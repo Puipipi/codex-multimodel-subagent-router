@@ -66,7 +66,7 @@ $oldPath = $env:Path
 $oldNpmRoot = $env:ROUTER_TEST_NPM_ROOT
 $oldPayload = $env:ROUTER_TEST_PAYLOAD
 $oldTransport = $env:SOL_LUNA_DSH_TRANSPORT
-$languageInstruction = 'Use English with the caller. Preserve evidence and authorization verbatim. Return results, verification, and blockers in a concise English final.'
+$languageInstruction = 'Return a concise final with results, verification, and blockers in the requested language or, if unspecified, the language of the task.'
 $captureRoot = Join-Path $temp 'capture'
 $captureHelper = New-CaptureHarness $captureRoot
 $payloadPath = Join-Path $temp 'payload.json'
@@ -221,7 +221,7 @@ process.stdin.on('data', chunk => {
     $toolCall = ConvertFrom-Json $response.result.content[0].text
     Assert-Equal $toolCall.name 'dsh_start' 'integration must call dsh_start'
     Assert-True ($toolCall.args.task.StartsWith($optionTask)) 'integration must preserve an option-like task verbatim'
-    Assert-True ($toolCall.args.task.EndsWith($languageInstruction)) 'integration must append the English handoff instruction'
+    Assert-True ($toolCall.args.task.EndsWith($languageInstruction)) 'integration must append the DSH result instruction'
     Assert-Equal (($toolCall.args.task -split [regex]::Escape($languageInstruction)).Count - 1) 1 'integration must send the language marker once'
     Assert-Equal $toolCall.args.cwd $cwd 'integration must preserve cwd'
     Assert-Equal $toolCall.args.provider 'deepseek-official' 'integration must default the provider'
@@ -231,7 +231,7 @@ process.stdin.on('data', chunk => {
     Assert-Equal $LASTEXITCODE 0 'real helper/client followup integration must exit successfully'
     $followCall = ConvertFrom-Json ((ConvertFrom-Json ($followRaw -join '')).result.content[0].text)
     Assert-True ($followCall.args.task.StartsWith($optionTask)) 'integration followup must preserve its task verbatim'
-    Assert-True ($followCall.args.task.EndsWith($languageInstruction)) 'integration followup must append the English handoff instruction'
+    Assert-True ($followCall.args.task.EndsWith($languageInstruction)) 'integration followup must append the DSH result instruction'
     Assert-Equal (($followCall.args.task -split [regex]::Escape($languageInstruction)).Count - 1) 1 'integration followup must send the language marker once'
 
     Write-Output 'PASS PowerShell helper argument, validation, prerequisite, and hidden real helper/client integration coverage.'

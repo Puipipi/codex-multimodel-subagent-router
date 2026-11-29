@@ -41,15 +41,16 @@ Runtime helpers require Node.js 24+. Legacy Windows DSH helpers additionally req
 
 ## Optional global communication policy
 
-To use the router’s communication rules across Codex chats, copy the block below into `$CODEX_HOME/AGENTS.md` (`~/.codex/AGENTS.md` by default). A nonempty `AGENTS.override.md` in the same directory takes precedence. If you use one, edit it instead. Replace only your existing equivalent communication rules, or paste the block alongside your other rules. The router does not edit either file. [How Codex discovers guidance](https://learn.chatgpt.com/docs/agent-configuration/agents-md#how-codex-discovers-guidance)
+To set a language preference across Codex chats, copy the block below into `$CODEX_HOME/AGENTS.md` (`~/.codex/AGENTS.md` by default). A nonempty `AGENTS.override.md` in the same directory takes precedence. If you use one, edit it instead. Replace only your existing equivalent language rules, or paste the block alongside your other rules. The router does not edit either file. [How Codex discovers guidance](https://learn.chatgpt.com/docs/agent-configuration/agents-md#how-codex-discovers-guidance)
 
 ```markdown
 ## Agent communication
 
 - Use English for operational messages between agents and between independent Codex chats, including dispatches, follow-ups, progress, questions, results, and blockers. Preserve quotations, code, commands, IDs, paths, tool output, and authorization wording verbatim.
-- Only the main chat speaks to the user, in Simplified Chinese. Subagents send updates, results, verification, and blockers to their parent through native messages as needed.
-- After the native channel confirms delivery of the final result or terminal blocker, end promptly with a zero-character final. Leave out whitespace, status markers, and summaries. Use a concise English final only if native delivery is unavailable or fails and the parent has not received the handoff.
+- Only the main chat speaks to the user, in the user’s preferred language (for example, Simplified Chinese).
 ```
+
+Specify the requested language in external DSH tasks. External DSH does not load Codex’s global `AGENTS.md`.
 
 ## Local checks and packaging
 

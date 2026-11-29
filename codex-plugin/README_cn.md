@@ -33,12 +33,13 @@ codex plugin list --json
 
 ## 可选的全局沟通规则
 
-如需在各个 Codex 会话通用这套沟通规则，可手动复制下方内容到 `$CODEX_HOME/AGENTS.md`，默认位置为 `~/.codex/AGENTS.md`。同目录下非空的 `AGENTS.override.md` 优先，使用该文件时请编辑它。已有同类沟通规则时，只替换那一段，否则把新规则加在现有规则旁。路由器不会改写这两个文件。[Codex 如何查找指导文件](https://learn.chatgpt.com/docs/agent-configuration/agents-md#how-codex-discovers-guidance)
+如需为各个 Codex 会话设置通用语言偏好，可手动复制下方内容到 `$CODEX_HOME/AGENTS.md`，默认位置为 `~/.codex/AGENTS.md`。同目录下非空的 `AGENTS.override.md` 优先，使用该文件时请编辑它。已有同类语言规则时，只替换那一段，否则把新规则加在现有规则旁。路由器不会改写这两个文件。[Codex 如何查找指导文件](https://learn.chatgpt.com/docs/agent-configuration/agents-md#how-codex-discovers-guidance)
 
 ```markdown
 ## 智能体沟通规则
 
 - 智能体之间及独立 Codex 会话之间的执行沟通用英文，包括派发、跟进、进度、提问、结果和阻塞。引用、代码、命令、标识符、路径、工具输出和授权措辞逐字保留。
-- 仅主会话以简体中文与用户沟通。子代理按需通过原生消息向父智能体发送进度、结果、验证证据和阻塞。
-- 原生通道确认交付最终结果或终止阻塞后立即结束，final 必须为零字符，连空白、状态标记和总结也不写。仅在原生通道不可用或发送失败，且父智能体尚未收到交接时，使用简短英文 final。
+- 仅主会话使用用户偏好的语言（例如简体中文）与用户沟通。
 ```
+
+派发给外部 DSH 时，请在任务里明确要求使用的语言。外部 DSH 不读取 Codex 的全局 `AGENTS.md`。
