@@ -155,6 +155,7 @@ try {
   const roleUpgradeActivatedConfig = await readFile(upgradeConfigPath, "utf8");
   const roleUpgradeActivatedRole = await readFile(upgradeRolePath, "utf8");
   ok(roleUpgradeActivatedRole.includes("[features]\nunbounded_connection_retries = false"), "activate writes the bounded retry feature to the dedicated role");
+  ok(roleUpgradeActivatedRole.includes("After successful handoff, end promptly with a zero-character final."), "activate replaces the historical language guidance with the English handoff rule");
   ok(roleUpgradeActivatedConfig.includes("# user-owned root configuration comment"), "activate preserves user root config comments");
   ok(roleUpgradeActivatedConfig.includes("unbounded_connection_retries = true"), "activate preserves the root retry feature");
   await roleUpgrade.rollbackFixture();

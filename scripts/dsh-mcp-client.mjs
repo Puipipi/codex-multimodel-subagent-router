@@ -8,7 +8,7 @@ const PUBLISHED_PACKAGE = `dsh-subagent-mcp@${PUBLISHED_VERSION}`; // Published 
 // One concise marker appended to every new start or follow-up message. A
 // follow-up gets its own instruction so agents started before this change are
 // covered too; the original task always remains a verbatim prefix.
-export const LANGUAGE_INSTRUCTION = '用户可见的进度与最终报告必须使用简体中文；代码、命令和内部 GPT-DeepSeek 通信可保持原文。';
+export const LANGUAGE_INSTRUCTION = 'Use English between agents and Codex chats. Preserve quotes, code, commands, IDs, paths, tool output, and authorization verbatim. Send updates, results, verification, and blockers to the parent via native messages as needed. After successful handoff, end promptly with a zero-character final. If native delivery is unavailable or fails and the parent has not received the handoff, use a concise English final. Only the main chat addresses the user.';
 
 const toolMap = {
   start: 'dsh_start', wait: 'dsh_wait', result: 'dsh_wait', followup: 'dsh_followup',

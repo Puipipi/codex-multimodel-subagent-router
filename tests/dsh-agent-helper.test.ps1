@@ -66,7 +66,7 @@ $oldPath = $env:Path
 $oldNpmRoot = $env:ROUTER_TEST_NPM_ROOT
 $oldPayload = $env:ROUTER_TEST_PAYLOAD
 $oldTransport = $env:SOL_LUNA_DSH_TRANSPORT
-$languageInstruction = '用户可见的进度与最终报告必须使用简体中文；代码、命令和内部 GPT-DeepSeek 通信可保持原文。'
+$languageInstruction = 'Use English between agents and Codex chats. Preserve quotes, code, commands, IDs, paths, tool output, and authorization verbatim. Send updates, results, verification, and blockers to the parent via native messages as needed. After successful handoff, end promptly with a zero-character final. If native delivery is unavailable or fails and the parent has not received the handoff, use a concise English final. Only the main chat addresses the user.'
 $captureRoot = Join-Path $temp 'capture'
 $captureHelper = New-CaptureHarness $captureRoot
 $payloadPath = Join-Path $temp 'payload.json'
@@ -221,7 +221,7 @@ process.stdin.on('data', chunk => {
     $toolCall = ConvertFrom-Json $response.result.content[0].text
     Assert-Equal $toolCall.name 'dsh_start' 'integration must call dsh_start'
     Assert-True ($toolCall.args.task.StartsWith($optionTask)) 'integration must preserve an option-like task verbatim'
-    Assert-True ($toolCall.args.task.EndsWith($languageInstruction)) 'integration must append the Chinese language instruction'
+    Assert-True ($toolCall.args.task.EndsWith($languageInstruction)) 'integration must append the English handoff instruction'
     Assert-Equal (($toolCall.args.task -split [regex]::Escape($languageInstruction)).Count - 1) 1 'integration must send the language marker once'
     Assert-Equal $toolCall.args.cwd $cwd 'integration must preserve cwd'
     Assert-Equal $toolCall.args.provider 'deepseek-official' 'integration must default the provider'
@@ -231,7 +231,7 @@ process.stdin.on('data', chunk => {
     Assert-Equal $LASTEXITCODE 0 'real helper/client followup integration must exit successfully'
     $followCall = ConvertFrom-Json ((ConvertFrom-Json ($followRaw -join '')).result.content[0].text)
     Assert-True ($followCall.args.task.StartsWith($optionTask)) 'integration followup must preserve its task verbatim'
-    Assert-True ($followCall.args.task.EndsWith($languageInstruction)) 'integration followup must append the Chinese language instruction'
+    Assert-True ($followCall.args.task.EndsWith($languageInstruction)) 'integration followup must append the English handoff instruction'
     Assert-Equal (($followCall.args.task -split [regex]::Escape($languageInstruction)).Count - 1) 1 'integration followup must send the language marker once'
 
     Write-Output 'PASS PowerShell helper argument, validation, prerequisite, and hidden real helper/client integration coverage.'

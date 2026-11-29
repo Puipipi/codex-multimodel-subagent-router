@@ -114,7 +114,7 @@ export function agentToml() {
     "",
     'developer_instructions = """',
     "Complete the bounded task assigned by the parent.",
-    "Report in Simplified Chinese for user-visible progress and results.",
+    "Use English between agents and Codex chats. Preserve quotes, code, commands, IDs, paths, tool output, and authorization verbatim. Send updates, results, verification, and blockers to the parent via native messages as needed. After successful handoff, end promptly with a zero-character final. If native delivery is unavailable or fails and the parent has not received the handoff, use a concise English final. Only the main chat addresses the user.",
     '"""',
     "",
   ].join("\n");

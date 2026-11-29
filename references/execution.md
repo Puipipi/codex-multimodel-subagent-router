@@ -118,12 +118,12 @@ node .\scripts\native-state.mjs finish --workspace (Get-Location).Path --task-no
 Every `spawn_agent` and every `followup_task` message must end with exactly this instruction, appended once:
 
 ```text
-用户可见的进度与最终报告必须使用简体中文；代码、命令和内部 GPT-DeepSeek 通信可保持原文。
+Use English between agents and Codex chats. Preserve quotes, code, commands, IDs, paths, tool output, and authorization verbatim. Send updates, results, verification, and blockers to the parent via native messages as needed. After successful handoff, end promptly with a zero-character final. If native delivery is unavailable or fails and the parent has not received the handoff, use a concise English final. Only the main chat addresses the user.
 ```
 
-Native children should not send unsolicited user-facing progress updates. Send a brief update only when blocked or when human action is needed. The final user-facing reply should usually be one to three Chinese lines with the result and whether the requested scope was followed; state failures and limits plainly. Send the parent one concise internal handoff with changed files, tests, and evidence/limits; do not repeat a long internal report in the user-facing final. Keep full evidence available to the parent and never hide failures to make the final shorter.
+Write operational dispatch and follow-up messages in English and carry original material verbatim. Only the main chat communicates with the user, in Simplified Chinese. The zero-character final also applies after successfully sending a terminal blocker. Leave out whitespace, status markers, and prose.
 
-The selected role supplies backend, model, and reasoning configuration. This route fixes the native DeepSeek role at `high`; it does not inherit the parent’s `xhigh` setting, so an `xhigh` parent request still runs this child at `high`. Use the selected role's fixed effort contract; do not override it with the parent effort merely because the host offers a reasoning-effort field. The suffix above sets the output language; it does not require sending progress updates.
+The selected role supplies backend, model, and reasoning configuration. This route fixes the native DeepSeek role at `high`; it does not inherit the parent’s `xhigh` setting, so an `xhigh` parent request still runs this child at `high`. Use the selected role's fixed effort contract; do not override it with the parent effort merely because the host offers a reasoning-effort field. An older managed native DeepSeek role may still contain the previous language instruction. A conflicting managed role must be refreshed through its supported activation flow before using that route for work requiring this policy.
 
 ## If the route is a configured API profile
 
@@ -235,7 +235,7 @@ Hook payloads expose `session_id` and `model`, not a reliable main/subagent role
 
 ## Legacy DSH compatibility
 
-The plugin's MCP tools (`dsh_start`, `dsh_wait`, `dsh_followup`, `dsh_events`, `dsh_trace`, and related tools) remain available only when the user explicitly chooses the external DSH workflow. They use the published `dsh-subagent-mcp@0.7.0` bridge, provider `deepseek-official`, model `deepseek-flash`, and the guarded per-chat ownership/writer leases. They are not the native DeepSeek route and must not silently replace it.
+The plugin's MCP tools (`dsh_start`, `dsh_wait`, `dsh_followup`, `dsh_events`, `dsh_trace`, and related tools) remain available only when the user explicitly chooses the external DSH workflow. They use the published `dsh-subagent-mcp@0.7.0` bridge, provider `deepseek-official`, model `deepseek-flash`, and the guarded per-chat ownership/writer leases. They are not the native DeepSeek route and must not silently replace it. The plugin's `scripts/dsh-mcp-client.mjs` appends the English handoff instruction to each `dsh_start` and `dsh_followup` task. Before using the installed legacy tools for this policy, verify that their installed client uses that instruction. An older installed client can still append the previous Chinese suffix.
 
 `dsh_trace` is a read-only snapshot of real DSH events, protected by a short-lived ticket and per-view HttpOnly cookie. It is not a live terminal or control channel, and DSH agents cannot appear as native Codex child panels. The browser labels, help, and errors are Simplified Chinese while commands and code stay unchanged.
 
