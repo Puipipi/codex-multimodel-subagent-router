@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {createPluginMcp} from "../scripts/plugin-mcp.mjs";
+import {NativeTasks} from "../scripts/native-state.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const temp = await mkdtemp(path.join(os.tmpdir(), "router-settings-mcp-"));
@@ -144,12 +145,13 @@ try {
     "router_settings_save",
     "router_settings_save_profile",
     "router_settings_check_credential",
+    "router_settings_list_api_models",
+    "router_connection_diagnostics",
     "router_settings_executor_status",
     "router_settings_apply",
   ]) ok(names.includes(name), `tools/list includes ${name}`);
-  for (const name of ["dsh_start", "dsh_status", "dsh_wait", "dsh_followup", "dsh_list", "dsh_trace"]) {
-    ok(names.includes(name), `tools/list retains legacy ${name}`);
-  }
+  equal(names.length, 11, "the server only advertises the eleven settings tools");
+  ok(names.every(name => !name.startsWith("dsh_")), "external DSH tools are not advertised");
 
   const openTool = tools.find(tool => tool.name === "router_settings_open");
   equal(openTool.title, "路由设置", "the entrypoint has a user-facing title");
@@ -495,12 +497,90 @@ try {
   equal(withoutResult.settings.profiles[withoutResult.profileId].contextWindow, undefined,
     "an absent contextWindow keeps the old profile definition shape");
 
-  const withoutIdentity = await toolCall("dsh_status", {agent_id: "missing"});
-  ok(isError(withoutIdentity), "legacy DSH tools still require trusted identity");
-  match(text(withoutIdentity), /_meta\.threadId/, "the legacy identity guard remains");
-  const ownedCheck = await toolCall("dsh_status", {agent_id: "missing"}, {threadId: "router-settings-test-chat"});
-  ok(isError(ownedCheck), "legacy DSH tools still enforce ownership");
-  match(text(ownedCheck), /not available to this chat/, "the legacy ownership guard remains");
+  {
+    let diagnosticCaller = null;
+    const diagnosticChildren = new Map();
+    const contextStateDir = path.join(temp, 'model-context-state');
+    const nativeTasks = new NativeTasks({stateDir: contextStateDir});
+    for (const [parentThreadId, childThreadId, taskNonce, executor, model] of [
+      ['chat-a', 'chat-a-api-child', 'diag-chat-a-001', 'api', 'mock-a'],
+      ['chat-b', 'chat-b-deepseek-child', 'diag-chat-b-001', 'deepseek', 'deepseek/deepseek-flash'],
+    ]) {
+      const profileId = 'abcdefabcdefabcdefabcdef';
+      await nativeTasks.reserveDispatch({parentThreadId, taskNonce, executor, profileId: executor === 'api' ? profileId : null, model});
+      await nativeTasks.begin({parentThreadId, childThreadId, taskNonce, model, binding: executor === 'api'
+        ? {executor, profileId, model, role: `native_api_${profileId}`, providerId: `api-native-${profileId}`}
+        : {executor, model, role: 'native_deepseek'}});
+    }
+    const contextServer = createPluginMcp({
+      stateDir: contextStateDir,
+      settingsPath: path.join(temp, 'model-context-router.json'),
+      readNativeModels: async () => [],
+      readCurrentModel: async ({threadId}) => ({model: threadId === 'chat-a' ? 'gpt-6.1-sol' : 'gpt-6-astra', provider: 'openai'}),
+      guardStatus: async () => ({state: 'unmanaged'}),
+      collectDiagnostics: async ({parentThreadId, registeredChildThreadIds}) => {
+        diagnosticCaller = parentThreadId;
+        diagnosticChildren.set(parentThreadId, registeredChildThreadIds);
+        return {available: true, rootCause: 'uncertain', events: []};
+      },
+    });
+    {
+      const readFor = async (threadId, id) => contextServer.handle({jsonrpc: '2.0', id, method: 'tools/call', params: {
+        name: 'router_settings_snapshot', arguments: {}, _meta: {threadId},
+      }});
+      const a1 = payload(await readFor('chat-a', 21));
+      const b = payload(await readFor('chat-b', 22));
+      const a2 = payload(await readFor('chat-a', 23));
+      equal(a1.currentMainModel.model, 'gpt-6.1-sol', 'snapshot resolves chat A from trusted per-request metadata');
+      equal(b.currentMainModel.model, 'gpt-6-astra', 'same MCP server resolves chat B independently');
+      equal(a2.currentMainModel.model, 'gpt-6.1-sol', 'interleaved requests do not retain the previous caller model');
+      const diagnostic = payload(await contextServer.handle({jsonrpc: '2.0', id: 24, method: 'tools/call', params: {
+        name: 'router_connection_diagnostics', arguments: {}, _meta: {threadId: 'chat-b'},
+      }}));
+      equal(diagnosticCaller, 'chat-b', 'explicit connection diagnostic uses the trusted MCP caller context');
+      const diagnosticForA = payload(await contextServer.handle({jsonrpc: '2.0', id: 27, method: 'tools/call', params: {
+        name: 'router_connection_diagnostics', arguments: {}, _meta: {threadId: 'chat-a'},
+      }}));
+      const diagnosticForUnknown = payload(await contextServer.handle({jsonrpc: '2.0', id: 28, method: 'tools/call', params: {
+        name: 'router_connection_diagnostics', arguments: {}, _meta: {threadId: 'chat-unknown'},
+      }}));
+      deepEqual(diagnosticChildren.get('chat-a'), ['chat-a-api-child'], 'diagnostics correlate only children owned by chat A');
+      deepEqual(diagnosticChildren.get('chat-b'), ['chat-b-deepseek-child'], 'diagnostics correlate only children owned by chat B');
+      deepEqual(diagnosticChildren.get('chat-unknown'), [], 'unknown parent receives no guessed or cross-chat children');
+      const forgedChildren = await contextServer.handle({jsonrpc: '2.0', id: 29, method: 'tools/call', params: {
+        name: 'router_connection_diagnostics', arguments: {registeredChildThreadIds: ['chat-b-deepseek-child']}, _meta: {threadId: 'chat-a'},
+      }});
+      ok(isError(forgedChildren), 'MCP clients cannot inject diagnostic child identifiers');
+      deepEqual(diagnosticChildren.get('chat-a'), ['chat-a-api-child'], 'rejected client IDs never enter diagnostic correlation');
+      const missingDiagnosticContext = await contextServer.handle({jsonrpc: '2.0', id: 26, method: 'tools/call', params: {
+        name: 'router_connection_diagnostics', arguments: {},
+      }});
+      ok(isError(missingDiagnosticContext), 'diagnostics refuse to collect without trusted caller metadata');
+      equal(diagnosticCaller, 'chat-unknown', 'missing caller metadata does not trigger another local log read');
+    }
+  }
+
+  {
+    const disabledSettings = path.join(temp, 'diagnostics-disabled-router.json');
+    await writeFile(disabledSettings, JSON.stringify({schemaVersion: 1, enabled: false, mode: 'fixed', fixedExecutor: 'luna', schedule: {peak: 'luna', valley: 'deepseek'}, profiles: {}}));
+    let diagnosticReads = 0;
+    const diagnosticServer = createPluginMcp({
+      stateDir: path.join(temp, 'diagnostics-disabled-state'), settingsPath: disabledSettings,
+      guardStatus: async () => ({state: 'unmanaged'}), readNativeModels: async () => [],
+      collectDiagnostics: async () => { diagnosticReads += 1; return {available: true, rootCause: 'uncertain', events: []}; },
+    });
+    {
+      const disabledDiagnostic = payload(await diagnosticServer.handle({jsonrpc: '2.0', id: 25, method: 'tools/call', params: {
+        name: 'router_connection_diagnostics', arguments: {}, _meta: {threadId: 'chat-a'},
+      }}));
+      equal(disabledDiagnostic.available, false, 'disabled routing returns unavailable without reading logs');
+      equal(diagnosticReads, 0, 'disabled routing performs zero diagnostic collection I/O');
+    }
+  }
+
+  const legacyCall = await toolCall("dsh_start", {task: "must not start", cwd: temp}, {threadId: "router-settings-test-chat"});
+  ok(isError(legacyCall), "removed external DSH tools cannot be invoked");
+  match(text(legacyCall), /Unknown tool: dsh_start/, "legacy dispatch is unavailable");
 
   equal((await readFile(settingsFile, "utf8")).includes("env-secret-never-returned"), false,
     "the settings file never contains the env credential");
@@ -551,7 +631,7 @@ try {
         return {applied: true, restartRequired: true, detail: "mock apply sk-apply-secret-1234567890"};
       },
     });
-    try {
+    {
       await injected.handle({
         jsonrpc: "2.0",
         id: 1,
@@ -676,8 +756,6 @@ try {
         "the stale apply asks the caller to reload");
       equal(applyCalls.length, beforeConflictCalls,
         "a stale apply never reaches the injected lifecycle");
-    } finally {
-      await injected.close();
     }
   }
 } finally {

@@ -45,6 +45,8 @@
 | `router_settings_save` | 用 `{settings, expectedSha256}` 保存完整配置；stale revision 被拒绝。 |
 | `router_settings_save_profile` | 新增或编辑 API 配置；编辑生成新不可变版本，旧版本保留。 |
 | `router_settings_check_credential` | 只检查本地 env/file/DSH 账号引用是否可用；返回 boolean，不返回密钥。 |
+| `router_settings_list_api_models` | 按选定的 API 协议和凭据列出模型。 |
+| `router_connection_diagnostics` | 读取最近本地连接错误分类。 |
 | `router_settings_executor_status` | 调用只读生命周期状态；生产入口显示真实安装/兼容/网关状态，不启动服务或模型。 |
 | `router_settings_apply` | 仅在用户点击后调用生产或注入的应用接口；不兼容 runtime 明确返回 unsupported。 |
 
@@ -126,10 +128,9 @@ applyApiConfiguration({settings, expectedSha256?}, {settingsPath})
 
 ```powershell
 node .\tests\plugin-router-settings.test.mjs
-node .\tests\plugin-mcp.test.mjs
 ```
 
-测试使用真实 stdio MCP 子进程完成 `initialize`、`tools/list`、`resources/list`、`resources/read`、设置读取/更新/重读、CAS 冲突、非法 profile、alias 迁移、`resourceProvided`、生产只读状态、旧 runtime unsupported apply 与旧 DSH 工具 ownership guard。另用注入 mock 覆盖 installed/healthy 状态、`apiVerified` 强制 false、状态详情脱敏、并发 apply 锁和 stale apply CAS。`contextWindow` 成功保存分支必须实际执行。
+测试使用真实 stdio MCP 子进程完成 `initialize`、`tools/list`、`resources/list`、`resources/read`、设置读取/更新/重读、CAS 冲突、非法 profile、alias 迁移、`resourceProvided`、生产只读状态、旧 runtime unsupported apply 与已移除的委派工具拒绝调用。另用注入 mock 覆盖 installed/healthy 状态、`apiVerified` 强制 false、状态详情脱敏、并发 apply 锁和 stale apply CAS。`contextWindow` 成功保存分支必须实际执行。
 
 宿主实际是否把入口显示为永久侧栏或线程侧面板，仍需要在目标桌面版本中人工验收；静态测试和模拟宿主不能证明该显示行为。
 

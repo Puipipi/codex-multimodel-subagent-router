@@ -39,20 +39,6 @@ export const API_PROVIDER_PRESETS = Object.freeze({
     credential: {type: 'dsh_account'},
   }),
 });
-export const ROUTER_SETTINGS_TOOL_NAMES = new Set([
-  'router_settings_open',
-  'router_settings_read',
-  'router_settings_update',
-  'router_settings_snapshot',
-  'router_settings_save',
-  'router_settings_save_profile',
-  'router_settings_check_credential',
-  'router_settings_list_api_models',
-  'router_connection_diagnostics',
-  'router_settings_executor_status',
-  'router_settings_apply',
-]);
-
 const SETTINGS_TOOL_META = {ui: {visibility: ['app']}};
 const SELECTOR_VALUES = new Set(['luna', 'deepseek', 'same']);
 const CREDENTIAL_TYPES = new Set(['env', 'file', 'dsh_account']);

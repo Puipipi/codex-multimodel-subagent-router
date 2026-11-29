@@ -85,14 +85,10 @@ function deepEqualArray(actual, expected, message) {
   checks += 1;
 }
 
-match(wrapper, /from '\.\/dsh-mcp-client\.mjs'/, 'the wrapper reuses the existing runClient');
-match(wrapper, /dsh-subagent-mcp@0\.7\.0/, 'the client pins the published DSH version');
-match(wrapper, /_meta\.threadId/, 'the wrapper requires trusted request metadata');
-match(wrapper, /not native Codex children/, 'the wrapper documents the native-child limitation');
-match(wrapper, /dsh_trace/, 'the wrapper exposes the browser trace');
-doesNotMatch(wrapper, /new Manager|session\/prompt/, 'the wrapper adds no DSH management loop');
-match(pluginDoc, /native Codex child/, 'the deployment doc states the browser-trace limitation');
-match(pluginDoc, /single-use (?:exchange )?ticket|short-lived/i, 'the deployment doc explains trace ticket exchange');
+match(wrapper, /export const TOOLS = ROUTER_SETTINGS_TOOLS/, 'the wrapper exposes only router settings tools');
+match(wrapper, /_meta\.threadId/, 'current thread context comes from trusted request metadata');
+doesNotMatch(wrapper, /dsh_(?:start|list|wait|trace)|dsh-mcp-client|plugin-trace/, 'external DSH tools are absent');
+match(pluginDoc, /DSH account can supply the API credential for DeepSeek/, 'plugin documentation preserves DSH credential scope');
 match(pluginDoc, /does \*\*not\*\* bundle a second scheduling skill|does not bundle a second scheduling skill/, 'the deployment doc records the single-skill rule');
 match(pluginDoc, /no automatic release.integration script/i, 'the deployment doc records that skill and plugin synchronization remains separate');
 match(pluginDoc, /does not mark them trusted/, 'the deployment doc preserves the human hook trust review');

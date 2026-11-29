@@ -29,7 +29,6 @@ const GUIDE_DOCS = new Set([
 ]);
 const BUILD_ONLY_SCRIPTS = new Set([
   "scripts/normalize-cargo-workspace-lock.mjs",
-  "scripts/patch-backend-windows.mjs",
 ]);
 const REQUIRED_FILES = [
   ".codex-plugin/plugin.json", ".agents/plugins/marketplace.json", ".mcp.json", "agents/openai.yaml",

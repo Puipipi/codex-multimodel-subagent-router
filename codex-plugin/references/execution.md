@@ -5,11 +5,11 @@
 ## Route a task
 
 The router has a global `enabled` switch, independent of `mode`. When it is
-off, do not create or continue any automatic native or DSH delegation, even
+off, do not create or continue any automatic native delegation, even
 for a one-task override or scheduled route. Codex handles repository file work
-directly until the user turns routing back on. Do not bypass this switch through
-the legacy DSH tools. The settings panel remains available while routing is
-off. An API compatibility guard failure blocks only API/DeepSeek executors.
+directly until the user turns routing back on. The settings panel remains
+available while routing is off. An API compatibility guard failure blocks only
+API/DeepSeek executors.
 Native Luna, `same`, and `native:<slug>` remain available without a patched
 runtime, even when that guard is disabled or unreadable. Resolve the selected
 executor (including peak/valley and chat overrides) before applying the API
@@ -25,11 +25,12 @@ has an approved runtime receipt.
 
 When the user turns routing off, stop creating automatic children and do the
 file work in the lead. Saving off asks the plugin to disable only its verified
-owned scheduler tasks and stop idle local gateways. Existing native or DSH
-children are allowed to finish; the last terminal callback retries deferred
-cleanup. If cleanup cannot be verified, report the Chinese settings message
-and let the user retry by saving the off setting again. Do not kill Codex or
-DSH processes. If the user environment still points exactly at this plugin's
+owned scheduler tasks and stop idle local gateways. Existing native children
+are allowed to finish. The last terminal callback retries deferred cleanup.
+Recorded active work from earlier versions can still defer cleanup. If cleanup
+cannot be verified, report the settings message and let the user retry by
+saving the off setting again. Do not kill Codex processes.
+If the user environment still points exactly at this plugin's
 owned bootstrap, clear only that `CODEX_CLI_PATH` value so the next launch
 resolves the official Codex app; preserve any later custom user value. The
 current process does not hot-switch, so restart may be required to use that
@@ -199,14 +200,14 @@ restart. See [native API executors](../docs/native-api-executors.md) and the
 
 ## If the route is deepseek
 
-Use native Codex collaboration, not DSH, for the formal task. Resolve the dedicated child role first:
+Use native Codex collaboration for the task, including when the DeepSeek API credential comes from a DSH account. Resolve the dedicated child role first:
 
 ```powershell
 $taskNonce = [guid]::NewGuid().ToString()
 node .\scripts\native-agent.mjs --executor deepseek --task-nonce $taskNonce --json
 ```
 
-Before emitting initial native spawn parameters, this command verifies the active native-isolated install journal, its runtime and bootstrap path, and the root compatibility receipt, then asks the owned bootstrap to observe the running Codex ancestor. The observed executable must match the approved patched binary hash. A legacy install without a verifiable receipt, a stock/staged-only runtime, or an unobservable backend is not ready; do not re-enable its task or spawn. For each DeepSeek follow-up, rerun the gate with the same nonce and `--reuse-child CHILD_THREAD_ID`; require `reuse_child:true` and `spawn:false`, then send `followup_task` to that child without spawning another. A missing or unhealthy installation fails closed: do not register a task, start a DSH session, directly spawn the gateway, replay old work, or switch executors. Initial work returns `agent_type: "native_deepseek"`, `fork_turns: "none"`, and an informational `resolved_model: "deepseek/deepseek-flash"`. Call `spawn_agent` only for initial work, with the bounded `task_name`, `agent_type: "native_deepseek"`, and `fork_turns: "none"`; omit `model` so the child role selects its fixed DeepSeek model and `high` reasoning effort, regardless of the parent’s effort setting. Keep the same child for corrections: use native `wait` for completion and `followup_task` for that child; never spawn a replacement just because an observation window ended. The installer uses a current-user Task Scheduler task to keep the gateway independent of the DSH/Codex child process tree; DSH remains only an explicit legacy workflow and does not create native Codex child sessions. After activation, fully exit and restart Codex for future chats to inherit the new user environment; an already running app does not refresh it.
+Before emitting initial native spawn parameters, this command verifies the active native-isolated install journal, its runtime and bootstrap path, and the root compatibility receipt, then asks the owned bootstrap to observe the running Codex ancestor. The observed executable must match the approved patched binary hash. A legacy install without a verifiable receipt, a stock/staged-only runtime, or an unobservable backend is not ready; do not re-enable its task or spawn. For each DeepSeek follow-up, rerun the gate with the same nonce and `--reuse-child CHILD_THREAD_ID`; require `reuse_child:true` and `spawn:false`, then send `followup_task` to that child without spawning another. A missing or unhealthy installation fails closed: do not register a task, directly spawn the gateway, replay old work, or switch executors. Initial work returns `agent_type: "native_deepseek"`, `fork_turns: "none"`, and an informational `resolved_model: "deepseek/deepseek-flash"`. Call `spawn_agent` only for initial work, with the bounded `task_name`, `agent_type: "native_deepseek"`, and `fork_turns: "none"`; omit `model` so the child role selects its fixed DeepSeek model and `high` reasoning effort, regardless of the parent’s effort setting. Keep the same child for corrections: use native `wait` for completion and `followup_task` for that child; never spawn a replacement just because an observation window ended. The installer uses a current-user Task Scheduler task to keep the gateway independent of the DSH/Codex child process tree. After activation, fully exit and restart Codex for future chats to inherit the new user environment; an already running app does not refresh it.
 For a private experiment, `--install-journal <path>` may select a different journal, but it must still prove the owned active install and exact runtime/bootstrap receipt; an empty value fails closed.
 
 Apply the shared writer and child-message contract above before this spawn. For a write task, reserve after the gate and before spawn; bind immediately after. For a read-only task, consume the intent with `record` after spawn using `--executor deepseek --model deepseek/deepseek-flash`. On a confirmed pre-spawn refusal, cancel with `native-state.mjs dispatch-cancel --task-nonce $taskNonce`.
@@ -233,14 +234,6 @@ Fixed mode is reported as a fixed executor selection. The same fixed selection s
 
 Hook payloads expose `session_id` and `model`, not a reliable main/subagent role. A model name alone cannot identify a child, because `same` deliberately uses the parent's model. Suppress only a child identified by trusted native task state or explicit role metadata. For an unknown hook context, emit status information only; never instruct the model to start another child. Native child chats never recursively delegate.
 
-## Legacy DSH compatibility
-
-The plugin's MCP tools (`dsh_start`, `dsh_wait`, `dsh_followup`, `dsh_events`, `dsh_trace`, and related tools) remain available only when the user explicitly chooses the external DSH workflow. They use the published `dsh-subagent-mcp@0.7.0` bridge, provider `deepseek-official`, model `deepseek-flash`, and the guarded per-chat ownership/writer leases. They are not the native DeepSeek route and must not silently replace it. The plugin's `scripts/dsh-mcp-client.mjs` includes a short DSH-specific instruction once on every `dsh_start` and `dsh_followup` task. External DSH has no native parent-message channel and does not load Codex’s global `AGENTS.md`. It returns a concise final in the explicitly requested language, or in the task’s language if unspecified. The caller can retrieve the result through `dsh_wait`.
-
-`dsh_trace` is a read-only snapshot of real DSH events, protected by a short-lived ticket and per-view HttpOnly cookie. It is not a live terminal or control channel, and DSH agents cannot appear as native Codex child panels. The browser labels, help, and errors are Simplified Chinese while commands and code stay unchanged.
-
-The DSH helper requires Node.js 24+ and PowerShell 7.3+. Keep credentials out of prompts, logs, the repository, and tool arguments. If the external provider or model is unavailable, report the exact limitation; do not fall back to Luna or another provider silently.
-
 ## Completion and evidence
 
-Use native `wait` and `thread/read` for the same child. A timeout means the task may still be running; retain the child handle and never start a duplicate. For DSH legacy work, `dsh_wait` is the reliable completion path. The lead reviews the returned diff, actual test commands and exit codes, and the evidence; do not claim desktop-panel acceptance from an isolated app-server test.
+Use native `wait` and `thread/read` for the same child. A timeout means the task may still be running; retain the child handle and never start a duplicate. The lead reviews the returned diff, actual test commands and exit codes, and the evidence; do not claim desktop-panel acceptance from an isolated app-server test.

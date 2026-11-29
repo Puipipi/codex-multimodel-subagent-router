@@ -15,7 +15,7 @@ metadata:
 
 ## 五个不变量
 
-1. **模型选择**：原生 Luna 从当前 catalog 解析；`same` 使用当前会话精确模型；`native:<slug>` 必须存在。API 使用不可变 profile ID。不可用就报告，不猜模型、不静默切换 backend、账号或 provider；DSH 仅显式 legacy。
+1. **模型选择**：原生 Luna 从当前 catalog 解析；`same` 使用当前会话精确模型；`native:<slug>` 必须存在。API 使用不可变 profile ID。不可用就报告，不猜模型、不静默切换 backend、账号或 provider。
 2. **可信归属**：native 归属来自 `CODEX_THREAD_ID` / `CODEX_SESSION_ID`，MCP 只信 `_meta.threadId`；不伪造 parent，不跨会话重绑。每个 child 保持原 nonce、模型、role、provider 和 profile，后续修改复用该 child。
 3. **租约**：写任务 reserve → spawn → bind → finish，冲突拒绝；不凭超时偷租约。结果不确定时保留 reservation；只读 gateway child 也要 gate → record，终态 complete。
 4. **兼容校验**：先解析执行器，再应用对应 guard。用户关闭则不创建或自动续问子代理；在途任务可收尾；API/DeepSeek 要求当前运行 CLI 与批准 receipt 的 hash 匹配。原生执行器独立于 API guard。普通路由不安装、Apply、独立启网关或改全局配置；仅已批准 runtime 的 gate 按既有受管生命周期检查/启动服务，不得绕过 gate；保存设置与显式 Apply 分开。
@@ -23,11 +23,11 @@ metadata:
 
 ## 按需读取
 
-- 派发、回传、writer 生命周期、native/API gate 和 legacy DSH：先读 [execution.md](references/execution.md)，再执行其中对应分支。
+- 派发、回传、writer 生命周期和 native/API gate：先读 [execution.md](references/execution.md)，再执行其中对应分支。
 - 判断“现在可用吗”：读 [capabilities.md](references/capabilities.md)，区分源码契约、离线验证、当前主机实测和未验收。
 - 排查旧补丁、授权或验收问题：读 [历史索引](references/history/README.md)，按需打开原位 dated docs，不将旧 0.164 补丁当作当前 CLI 能力。
 - 安装身份切换与回滚：读 [迁移说明](docs/identity-migration.md)；canonical 复制排除 `codex-plugin/`，旧目录保留 scripts 以兼容在途引用。
 
-每条原生 spawn/followup 消息附一次 [execution.md](references/execution.md) 的简短交接提示。legacy DSH 的 start/followup 由同版 `scripts/dsh-mcp-client.mjs` 附带对应的结果提示。
+每条原生 spawn/followup 消息附一次 [execution.md](references/execution.md) 的简短交接提示。
 
 子代理按需通过原生消息向父智能体更新进展并交接，只有父智能体与用户沟通。确认交付最终结果或终止阻塞后，final 必须为零字符。原生交接未送达时，用简短 final 交接。主智能体审阅实际结果，不把 mock、包哈希或 agent 报告当作 GUI/外部调用验收。

@@ -6,7 +6,7 @@ The plugin does not bundle a second scheduling skill. Install the standalone ski
 
 Hooks are auto-discovered and installation does not mark them trusted. Review them through `/hooks`. The settings MCP exposes configuration/status and static resources; saving is distinct from explicit Apply. API guard failure does not block native models, while user-off blocks new automatic delegation. API/DeepSeek dispatch requires the approved current running runtime; ordinary task routing never installs or starts one.
 
-Legacy DSH tools require trusted `_meta.threadId`, preserve ownership and writer leases, and are explicit compatibility only. They are never an automatic native fallback. Trace uses a single-use exchange ticket and per-view HttpOnly cookie; it is a snapshot, not a native Codex child panel.
+The MCP server provides the router settings panel and its configuration tools. Native Codex agents handle delegation. A DSH account can supply the API credential for DeepSeek.
 
 Read [current capabilities](references/capabilities.md) before making availability claims. The 0.13.0 candidate separately passed official 0.167 isolated installation, identity cutover and rollback, plus MCP enumeration/static HTML. Candidate hooks remained enabled/untrusted. Daily-host cutover, real GUI and external API calls remained unverified at the recorded baseline; read later local receipts for host status. Historical 0.10/0.11 patch, authorization and acceptance narratives are accessed through the [history index](references/history/README.md), not loaded into every task.
 

@@ -15,7 +15,6 @@ jobs:
       - run: node tests/route.test.mjs
       - run: node tests/route-hook.test.mjs
       - run: node tests/computer-use-routing.test.mjs
-      - run: node tests/dsh-mcp-client.test.mjs
       - run: node tests/native-api-settings.test.mjs
       - run: node tests/native-api-routing.test.mjs
       - run: node tests/router-recovery-models.test.mjs
@@ -30,7 +29,6 @@ jobs:
       - run: node tests/docs.test.mjs
       - run: node tests/router-identity.test.mjs
       - run: node tests/router-identity-migration.test.mjs
-      - run: node scripts/patch-backend-windows.test.mjs
       - name: Plugin tests (only when present)
         run: |
           set -e
@@ -129,5 +127,3 @@ jobs:
             throw 'RUN_NATIVE_API_CLI_SMOKE is true but SOL_LUNA_NATIVE_API_SMOKE_BINARY/SHA256 are not set'
           }
           node tests/native-api-cli-smoke.mjs
-      - shell: pwsh
-        run: ./tests/dsh-agent-helper.test.ps1

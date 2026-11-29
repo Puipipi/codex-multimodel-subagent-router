@@ -42,4 +42,4 @@ codex plugin list --json
 - 仅主会话使用用户偏好的语言（例如简体中文）与用户沟通。
 ```
 
-即使使用 DSH 账号提供 API 凭据，原生 DeepSeek 子代理仍走同一套 Codex 原生交接流程。
+外部模型通过配置的 API 和相应兼容性检查，以 Codex 原生子代理运行。DSH 账号仅提供 DeepSeek API 凭据。发行包不包含外部智能体启动器或 DSH MCP 桥接。
