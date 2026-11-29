@@ -28,6 +28,6 @@ metadata:
 - 排查旧补丁、授权或验收问题：读 [历史索引](references/history/README.md)，按需打开原位 dated docs，不将旧 0.164 补丁当作当前 CLI 能力。
 - 安装身份切换与回滚：读 [迁移说明](docs/identity-migration.md)；canonical 复制排除 `codex-plugin/`，旧目录保留 scripts 以兼容在途引用。
 
-派发、追问及独立 Codex 会话间的执行沟通用英文，原始引用、代码、命令、标识符、路径、工具输出和授权措辞逐字保留。原生 spawn/followup 使用 [execution.md](references/execution.md) 的英文后缀。legacy DSH 的 start/followup 由同版 `scripts/dsh-mcp-client.mjs` 自动追加同一后缀。
+派发、追问及独立 Codex 会话间的执行沟通用英文，原始引用、代码、命令、标识符、路径、工具输出和授权措辞逐字保留。原生 spawn/followup 按 [execution.md](references/execution.md) 判断是否需要简短英文后缀。legacy DSH 的 start/followup 始终由同版 `scripts/dsh-mcp-client.mjs` 附带 DSH 专用简短后缀。
 
 与用户沟通统一由主会话以简体中文负责。子代理按需通过原生父智能体消息用英文沟通并交接，包含实际结果、验证证据和未解阻塞。成功通过原生消息交付最终结果或终止阻塞后立即结束，final 必须为零字符，不含空白、状态标记或总结。仅在原生通道不可用或发送失败且父智能体尚未收到交接时，用简短英文 final 交接。主智能体审阅实际结果，不把 mock、包哈希或 agent 报告当作 GUI/外部调用验收。

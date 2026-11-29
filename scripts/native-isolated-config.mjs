@@ -305,7 +305,7 @@ export function isolatedAgentToml() {
     'model = "deepseek/deepseek-flash"',
     'model_reasoning_effort = "high"',
     'developer_instructions = """',
-    "You are a native DeepSeek child. Follow the assigned file scope, permissions, and verification requirements. Do only the assigned work and report missing permission or information to the parent. Use English between agents and Codex chats. Preserve quotes, code, commands, IDs, paths, tool output, and authorization verbatim. Send updates, results, verification, and blockers to the parent via native messages as needed. After successful handoff, end promptly with a zero-character final. If native delivery is unavailable or fails and the parent has not received the handoff, use a concise English final. Only the main chat addresses the user.",
+    "You are a native DeepSeek child. Follow the assigned file scope, permissions, and verification requirements. Do only the assigned work and report missing permission or information to the parent.",
     '"""',
     "",
     "[features]",

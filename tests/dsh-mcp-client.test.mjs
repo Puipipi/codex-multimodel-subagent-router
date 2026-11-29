@@ -402,6 +402,19 @@ for (const [name, request, pattern] of [
 }
 
 {
+  const task = `Quoted guidance:\n${LANGUAGE_INSTRUCTION}\nEnd quote.`;
+  const test = harness((child, message, state) => {
+    if (message.method === 'initialize') initialize(child, message);
+    else if (message.method === 'tools/call') {
+      state.args = message.params.arguments;
+      toolResult(child, message);
+    }
+  });
+  await test.run({action: 'start', args: {task, cwd: 'C:\\work'}});
+  equal(test.state.args.task, `${task}\n\n${LANGUAGE_INSTRUCTION}`, 'quoted guidance is preserved and does not count as the trailing instruction');
+}
+
+{
   const root = mkdtempSync(path.join(os.tmpdir(), 'dsh-entry-'));
   const oldCwd = process.cwd();
   try {

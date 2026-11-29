@@ -259,8 +259,8 @@ ok(role.includes("[features]\nunbounded_connection_retries = false"), "dedicated
 ok(!/^unbounded_connection_retries\s*=\s*true$/m.test(role), "dedicated DeepSeek role does not inherit an enabled retry override");
 ok(role.includes('name = "native_deepseek"') && role.includes("description ="), "role remains discoverable by the agent loader");
 ok(role.includes("developer_instructions = \"\"\""), "role contains developer instructions");
-ok(role.includes("Use English between agents and Codex chats."), "role requires English for operational messages");
-ok(role.includes("After successful handoff, end promptly with a zero-character final."), "role ends silently after native handoff");
+ok(role.includes("Follow the assigned file scope, permissions, and verification requirements."), "role retains bounded-task instructions");
+ok(!role.includes("zero-character final"), "communication guidance belongs to dispatch, not the role");
 ok(!/^model_provider\s*=/m.test(role), "role does not attempt an unsupported provider override");
 ok(!/^(sandbox_mode|approval_policy|approval_mode)\s*=/m.test(role), "role does not alter inherited execution permissions");
 

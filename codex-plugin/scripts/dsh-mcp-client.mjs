@@ -8,7 +8,7 @@ const PUBLISHED_PACKAGE = `dsh-subagent-mcp@${PUBLISHED_VERSION}`; // Published 
 // One concise marker appended to every new start or follow-up message. A
 // follow-up gets its own instruction so agents started before this change are
 // covered too; the original task always remains a verbatim prefix.
-export const LANGUAGE_INSTRUCTION = 'Use English between agents and Codex chats. Preserve quotes, code, commands, IDs, paths, tool output, and authorization verbatim. Send updates, results, verification, and blockers to the parent via native messages as needed. After successful handoff, end promptly with a zero-character final. If native delivery is unavailable or fails and the parent has not received the handoff, use a concise English final. Only the main chat addresses the user.';
+export const LANGUAGE_INSTRUCTION = 'Use English with the caller. Preserve evidence and authorization verbatim. Return results, verification, and blockers in a concise English final.';
 
 const toolMap = {
   start: 'dsh_start', wait: 'dsh_wait', result: 'dsh_wait', followup: 'dsh_followup',
@@ -86,7 +86,7 @@ export function resolvePublishedEntry({env = process.env} = {}) {
 }
 
 function appendLanguageInstruction(task) {
-  if (task.includes(LANGUAGE_INSTRUCTION)) return task;
+  if (task === LANGUAGE_INSTRUCTION || task.endsWith(`\n\n${LANGUAGE_INSTRUCTION}`)) return task;
   return `${task}\n\n${LANGUAGE_INSTRUCTION}`;
 }
 
