@@ -50,7 +50,7 @@ To set a language preference across Codex chats, copy the block below into `$COD
 - Only the main chat speaks to the user, in the user’s preferred language (for example, Simplified Chinese).
 ```
 
-Specify the requested language in external DSH tasks. External DSH does not load Codex’s global `AGENTS.md`.
+Native DeepSeek subagents use the same Codex handoff even when their API credential comes from a DSH account.
 
 ## Local checks and packaging
 

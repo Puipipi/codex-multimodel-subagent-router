@@ -42,4 +42,4 @@ codex plugin list --json
 - 仅主会话使用用户偏好的语言（例如简体中文）与用户沟通。
 ```
 
-派发给外部 DSH 时，请在任务里明确要求使用的语言。外部 DSH 不读取 Codex 的全局 `AGENTS.md`。
+即使使用 DSH 账号提供 API 凭据，原生 DeepSeek 子代理仍走同一套 Codex 原生交接流程。
