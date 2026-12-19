@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { resolveDeepSeekAuth } from "./native-credentials.mjs";
@@ -233,9 +233,23 @@ async function requireRegularOrAbsent(file) {
 export async function loadRouterSettings(file = defaultRouterSettingsPath()) {
   const { settings } = await readRouterSettingsSnapshot(file);
   const projectsFile = path.join(path.dirname(file), "project-workspaces.json");
-  if (!await requireRegularOrAbsent(projectsFile)) return settings;
-  const projectWorkspaces = validateProjectWorkspaces(JSON.parse(await readFile(projectsFile, "utf8")));
-  return { ...settings, projectWorkspaces };
+  const projects = await requireRegularOrAbsent(projectsFile)
+    ? validateProjectWorkspaces(JSON.parse(await readFile(projectsFile, "utf8")))
+    : settings.projectWorkspaces;
+  if (!Object.keys(projects).length) return settings;
+  // Native registration stores the host's real path. Expand only trusted
+  // mapping entries, once per settings read, never each historical child.
+  // Keep the lexical paths for old checkouts that may no longer exist.
+  const expanded = await Promise.all(Object.entries(projects).map(async ([id, dirs]) => {
+    const resolved = await Promise.all(dirs.map(async dir => {
+      try { return normalizePathForMatch(await realpath(dir)); }
+      catch { return null; }
+    }));
+    return [id, [...new Set([...dirs, ...resolved.filter(Boolean)])]];
+  }));
+  // Reject aliases that resolve to another project's directory. The saved
+  // mapping and the canonical scope of each writer lease stay unchanged.
+  return {...settings, projectWorkspaces:validateProjectWorkspaces(Object.fromEntries(expanded))};
 }
 
 export async function readRouterSettingsSnapshot(file = defaultRouterSettingsPath()) {

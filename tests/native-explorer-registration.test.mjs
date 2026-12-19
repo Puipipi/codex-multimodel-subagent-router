@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -93,6 +93,21 @@ try {
   assert.match(run("record-native", newArgs, {CODEX_THREAD_ID:"other-parent"}).stderr, /No matching native child/);
   assert.equal(ok(run("record-native",newArgs)).task.workspace, desktop.workspace, "persist original host cwd");
   assert.match(run("record-native",newArgs.map(x=>x==="mapped-nonce"?"other-nonce":x)).stderr, /cannot be rebound/);
+  // A configured path can be a Windows short name or junction, while the
+  // lease and host record contain the real directory. Preserve both spellings.
+  const alias = path.join(root,"project-alias");
+  symlinkSync(workspace,alias,process.platform === "win32" ? "junction" : "dir");
+  const mapFile = path.join(settings,"project-workspaces.json");
+  writeFileSync(mapFile,JSON.stringify({cua:[alias,mapped],other:[home]}));
+  for (const args of [registerArgs,desktopArgs]) {
+    const prior = ok(run("record-native",args)).task;
+    assert.deepEqual(ok(run("record-native",viaAlias(args))).task,prior);
+    assert.match(run("record-native",wrongScope).stderr,/workspace/);
+  }
+  const listed = ok(run("pool",["--workspace",alias])).pool.entries;
+  assert.ok(listed.some(row=>row.child_thread_id==="child-explorer"));
+  writeFileSync(mapFile,JSON.stringify({cua:[alias,mapped],other:[workspace,home]}));
+  assert.match(run("record-native",viaAlias(registerArgs)).stderr,/projectWorkspaces/);
   assert.equal(classifyTaskDelegation({taskText:"run integration tests"}).role,"worker");
   assert.equal(classifyTaskDelegation({taskText:"find references"}).role,"explorer");
   assert.equal(classifyTaskDelegation({taskText:"find references"}).requires_frontier_review,false);
