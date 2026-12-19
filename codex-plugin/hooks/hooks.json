@@ -1,5 +1,16 @@
 {
   "hooks": {
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/scripts/subagent-start-hook.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
@@ -14,7 +25,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": "^(?:Agent|(?:collaboration(?:__|::|[.:/_-])?)?(?:spawn_agent|followup_task))$",
         "hooks": [
           {
             "type": "command",

@@ -1,0 +1,11 @@
+[
+  {
+    "标题": "oh-my-codex 子代理复用账本",
+    "类别": "上游源码",
+    "功能": "派发前工作线清单",
+    "描述": "借鉴按角色、工作线和状态列出可续用子代理的设计。scripts/native-slot-pool.mjs 使用本项目既有的父会话和工作区登记，历史记录只显示为未知。",
+    "来源": {
+      "URL": "https://github.com/Yeachan-Heo/oh-my-codex/blob/8fb138daeae8d3dc4d3314988eadd18cf3f8372b/src/subagents/tracker.ts#L1802-L1888"
+    }
+  }
+]

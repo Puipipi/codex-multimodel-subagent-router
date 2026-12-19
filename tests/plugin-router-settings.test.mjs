@@ -103,6 +103,9 @@ const child = spawn(process.execPath, [path.join(root, "scripts", "plugin-mcp.mj
   windowsHide: true,
 });
 const client = new StdioClient(child);
+// The injected in-process service also takes the per-Codex-home maintenance lock.
+const priorHome = process.env.CODEX_HOME;
+process.env.CODEX_HOME = env.CODEX_HOME;
 
 function payload(response) {
   return response.result?.structuredContent ?? JSON.parse(response.result?.content?.[0]?.text ?? "null");
@@ -125,6 +128,8 @@ try {
     capabilities: {},
     clientInfo: {name: "router-settings-test", version: "1.0.0"},
   });
+  equal(init.result.serverInfo.version, JSON.parse(await readFile(path.join(root,'.codex-plugin','plugin.json'),'utf8')).version,
+    'settings service reports the installed plugin version');
   equal(init.result.protocolVersion, "2025-11-25", "initialize negotiates MCP 2025-11-25");
   ok(init.result.capabilities.tools, "initialize advertises tools");
   ok(init.result.capabilities.resources, "initialize advertises resources");
@@ -150,7 +155,8 @@ try {
     "router_settings_executor_status",
     "router_settings_apply",
   ]) ok(names.includes(name), `tools/list includes ${name}`);
-  equal(names.length, 11, "the server only advertises the eleven settings tools");
+  equal(names.length, 12, "eleven settings tools and one board");
+  ok(names.includes("router_swarm_board"), "MCP exposes the project board");
   ok(names.every(name => !name.startsWith("dsh_")), "external DSH tools are not advertised");
 
   const openTool = tools.find(tool => tool.name === "router_settings_open");
@@ -258,6 +264,17 @@ try {
   equal(initial.values.mode, "auto", "the default mode is automatic");
   equal(initial.values.peak, "luna", "the default peak selector is Luna");
   equal(initial.values.valley, "deepseek", "the default valley selector is DeepSeek");
+  equal(initial.values.newChildBudget, null, "older settings do not impose a budget until configured");
+
+  const budget = await toolCall("router_settings_update", {set: {newChildBudget: 0}});
+  ok(!isError(budget), "the settings surface can block fresh subagents with a zero budget");
+  equal(payload(budget).values.newChildBudget, 0, "zero survives the save");
+  const invalidBudget = await toolCall("router_settings_update", {set: {newChildBudget: 1.5}});
+  ok(isError(invalidBudget), "the settings surface rejects a fractional budget");
+  const budgetSnapshot = payload(await toolCall("router_settings_snapshot", {}));
+  equal(budgetSnapshot.settings.newChildBudget, 0, "invalid updates preserve the saved budget");
+  const clearedBudget = await toolCall("router_settings_update", {set: {newChildBudget: null}});
+  equal(payload(clearedBudget).values.newChildBudget, null, "the settings surface accepts disabling the budget");
 
   const opened = await toolCall("router_settings_open", {});
   ok(!isError(opened), "the entrypoint accepts an empty object");
@@ -759,6 +776,8 @@ try {
     }
   }
 } finally {
+  if (priorHome === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = priorHome;
   await client.close();
   await rm(temp, {recursive: true, force: true});
 }

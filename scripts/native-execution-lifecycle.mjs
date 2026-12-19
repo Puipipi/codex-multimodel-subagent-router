@@ -48,28 +48,31 @@ export async function clearOwnedBootstrapOverride({
   const genericJournalPath = path.join(routerRuntimeRoot(env), API_BOOTSTRAP_JOURNAL);
   let genericBytes = null;
   try { genericBytes = await readFile(genericJournalPath); }
-  catch (error) { if (error?.code !== 'ENOENT') return {cleared: false, preserved: true, message: 'API 启动器记录无法读取；保留 CLI 路径并停用新分工。'}; }
+  catch (error) { if (error?.code !== 'ENOENT') return {cleared: false, preserved: true, message: 'API 启动器记录无法读取；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。'}; }
   if (genericBytes !== null) {
     let genericJournal;
     try { genericJournal = JSON.parse(genericBytes.toString('utf8')); }
-    catch { return {cleared: false, preserved: true, message: 'API 启动器记录无效；保留 CLI 路径并停用新分工。'}; }
+    catch { return {cleared: false, preserved: true, message: 'API 启动器记录无效；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。'}; }
     if (genericJournal?.owner !== API_BOOTSTRAP_OWNER || genericJournal.schemaVersion !== 1
         || genericJournal.phase !== 'applied' || !samePath(genericJournal.paths?.maintenanceRoot, routerRuntimeRoot(env))) {
-      return {cleared: false, preserved: true, message: 'API 启动器所有权无法确认；保留 CLI 路径并停用新分工。'};
+      return {cleared: false, preserved: true, message: 'API 启动器所有权无法确认；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。'};
     }
     try {
       const result = await disarmApiBootstrap({journalPath: genericJournalPath, adapter: environmentAdapter});
-      if (result?.disarmed !== true) return {cleared: false, preserved: true, message: 'API 启动器路径已发生变化；保留用户路径并停用新分工。'};
+      if (result?.disarmed !== true) return {cleared: false, preserved: true, message: 'API 启动器路径已发生变化；保留用户路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。'};
       return {cleared: true, message: '已解除本插件拥有的 API 启动器覆盖；当前进程不热切换，下次启动使用官方 Codex。'};
     } catch {
-      return {cleared: false, preserved: true, message: 'API 启动器无法安全解除；保留 CLI 路径并停用新分工。'};
+      return {cleared: false, preserved: true, message: 'API 启动器无法安全解除；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。'};
     }
   }
   const journalPath = env.SOL_LUNA_NATIVE_INSTALL_JOURNAL;
   if (typeof journalPath !== 'string' || !journalPath.trim()) return {cleared: false, skipped: true, message: '没有受管兼容安装；未修改用户 CLI 路径。'};
   let journal;
   try { journal = await readDeepseekJournal(journalPath); }
-  catch { return {cleared: false, message: '兼容安装记录无法验证；保留 CLI 路径并停用新分工。'}; }
+  catch (error) {
+    if (error?.code === 'ENOENT') return {cleared: false, skipped: true};
+    return {cleared: false, preserved: true, message: '旧版 DeepSeek 兼容安装记录无法读取，已保留现有 CLI 路径。'};
+  }
   const snapshot = journal?.environmentSnapshot;
   const expectedJournal = snapshot?.next?.SOL_LUNA_NATIVE_INSTALL_JOURNAL;
   const expectedCli = snapshot?.next?.CODEX_CLI_PATH;
@@ -77,7 +80,7 @@ export async function clearOwnedBootstrapOverride({
       || !samePath(journal.paths?.journalPath, journalPath)
       || !sameEnvValue(expectedJournal, {present: true, value: path.resolve(journalPath)})
       || expectedCli?.present !== true || typeof expectedCli.value !== 'string') {
-    return {cleared: false, preserved: true, message: '兼容安装所有权无法确认；保留现有 CLI 路径并停用新分工。'};
+    return {cleared: false, preserved: true, message: '兼容安装所有权无法确认；保留现有 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。'};
   }
   const configuredJournal = await environmentAdapter.get('SOL_LUNA_NATIVE_INSTALL_JOURNAL');
   if (!sameEnvValue(configuredJournal, expectedJournal)) {
@@ -174,13 +177,10 @@ async function stopOwnedIdleExecutionsUnlocked({
         return unavailableStop(`${service.label} 后台网关未能确认停止；请在设置中重试。`, result?.reason || 'stop_unconfirmed');
       }
     }
-    const notices = [
-      bootstrapOverride?.message,
-      ...(legacyRecordMissing ? ['旧版 DeepSeek 安装记录已缺失；跳过未登记的旧服务。'] : []),
-    ].filter(Boolean);
+    const message = bootstrapOverride?.message;
     return {stopped: true, deferred: false, servicesStopped: services.length, bootstrapOverride,
       ...(legacyRecordMissing ? {legacyRecordMissing: true} : {}),
-      ...(notices.length ? {message: notices.join(' ')} : {})};
+      ...(message ? {message} : {})};
   } catch {
     return unavailableStop('后台执行器状态无法确认或停止失败；设置已关闭，请在路由设置中重试。', 'stop_failed');
   }

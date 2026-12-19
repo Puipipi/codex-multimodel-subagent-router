@@ -32,6 +32,17 @@ export function normalizeWorkspace(workspace) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+export function normalizePathForMatch(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  let cleaned = value.trim();
+  if (cleaned.startsWith('\\\\?\\')) cleaned = cleaned.slice(4);
+  if (!path.isAbsolute(cleaned) || (process.platform === 'win32' && path.parse(cleaned).root.length === 1)) return null;
+  const absolute = path.resolve(cleaned);
+  const root = path.parse(absolute).root;
+  const resolved = absolute === root ? root : absolute.replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 // Resolve the real directory, not just the spelling. This collapses Windows
 // case/short-name/trailing-separator aliases and symlinks/junctions so two
 // aliases of one directory cannot take independent writer leases.

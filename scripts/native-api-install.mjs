@@ -45,6 +45,7 @@ import { withRouterMaintenanceLock } from "./native-router-maintenance-lock.mjs"
 const JOURNAL_VERSION = 1;
 const REGISTRY_VERSION = 1;
 export const NATIVE_API_SOURCE_FILES = Object.freeze([
+  "gateway-guards.mjs",
   "native-api-gateway.mjs",
   "native-api-protocol.mjs",
   "native-api-serve.mjs",

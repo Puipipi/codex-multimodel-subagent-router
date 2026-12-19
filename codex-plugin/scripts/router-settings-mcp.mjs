@@ -197,7 +197,9 @@ export const ROUTER_SETTINGS_TOOLS = [
             enabled: {type: 'boolean'},
             mode: {type: 'string', enum: ['auto', 'fixed', 'scheduled']},
             fixedExecutor: {type: 'string'},
-            computerUseExecutor: {type: 'string', description: 'inherit or native:<exact-slug>; computer-use routing only. Catalog presence does not certify computer-use capability.'},
+            computerUseExecutor: {type: 'string', description: 'off disables separate computer-use dispatch, inherit uses general routing, native:<exact-slug> selects a dedicated model. Catalog presence does not certify capability.'},
+            newChildBudget: {type: ['integer', 'null'], minimum: 0, maximum: 1000,
+              description: 'Cumulative new child admissions per parent chat while a budget is configured. Null turns off the budget.'},
             peak: {type: 'string'},
             valley: {type: 'string'},
           },
@@ -460,6 +462,7 @@ function valuesFor(settings) {
     mode: settings.mode,
     fixedExecutor: settings.mode === 'fixed' ? settings.fixedExecutor ?? '' : '',
     computerUseExecutor: settings.computerUseExecutor ?? 'inherit',
+    newChildBudget: settings.newChildBudget ?? null,
     peak: settings.schedule?.peak ?? 'luna',
     valley: settings.schedule?.valley ?? 'deepseek',
   };
@@ -501,8 +504,13 @@ function settingsReadResult(settings, nativeModels = []) {
         },
         computerUseExecutor: {
           type: 'string', title: '电脑操作模型',
-          enum: [...new Set(['inherit', ...nativeModels.map(model => `native:${model.value}`), settings.computerUseExecutor ?? 'inherit'])],
-          description: '仅电脑操作任务使用；inherit 继承普通路由。目录可选不代表已验证电脑操作能力。',
+          enum: [...new Set(['inherit', 'off', ...nativeModels.map(model => `native:${model.value}`), settings.computerUseExecutor ?? 'inherit'])],
+          description: 'off 关闭电脑操作子代理派发，inherit 继承普通路由。选择原生模型前请确认它支持电脑操作。',
+        },
+        newChildBudget: {
+          type: ['integer', 'null'], minimum: 0, maximum: 1000,
+          title: '每个会话的新建预算',
+          description: '只统计通过路由检查的新建请求。留空不启用预算，0 禁止新建。续派和完成不消耗或归还预算。',
         },
         peak: {
           type: 'string',
@@ -517,7 +525,7 @@ function settingsReadResult(settings, nativeModels = []) {
           description: '仅自定义峰谷模式使用。',
         },
       },
-      required: ['enabled', 'mode', 'fixedExecutor', 'computerUseExecutor', 'peak', 'valley'],
+      required: ['enabled', 'mode', 'fixedExecutor', 'computerUseExecutor', 'newChildBudget', 'peak', 'valley'],
     },
     values: valuesFor(settings),
     layout: [
@@ -528,6 +536,7 @@ function settingsReadResult(settings, nativeModels = []) {
           {kind: 'property', property: 'mode'},
           {kind: 'property', property: 'fixedExecutor'},
           {kind: 'property', property: 'computerUseExecutor'},
+          {kind: 'property', property: 'newChildBudget'},
           {kind: 'property', property: 'peak'},
           {kind: 'property', property: 'valley'},
         ],
@@ -832,7 +841,7 @@ export function createRouterSettingsService({
 
   async function updateSettingsLocked(args) {
     exactObject(args, new Set(['set', 'expectedSha256']), 'router_settings_update arguments');
-    const set = exactObject(args.set, new Set(['enabled', 'mode', 'fixedExecutor', 'computerUseExecutor', 'peak', 'valley']), 'set');
+    const set = exactObject(args.set, new Set(['enabled', 'mode', 'fixedExecutor', 'computerUseExecutor', 'newChildBudget', 'peak', 'valley']), 'set');
     if (!Object.keys(set).length) throw new Error('set must contain at least one setting.');
     const expected = args.expectedSha256 === undefined ? undefined : requireHash(args.expectedSha256, 'expectedSha256');
     const current = await readRouterSettingsSnapshot(settingsPath);
@@ -846,6 +855,7 @@ export function createRouterSettingsService({
       next.mode = set.mode;
     }
     if (set.computerUseExecutor !== undefined) next.computerUseExecutor = set.computerUseExecutor;
+    if (Object.hasOwn(set, 'newChildBudget')) next.newChildBudget = set.newChildBudget;
     if (set.fixedExecutor !== undefined) {
       if (typeof set.fixedExecutor !== 'string') throw new Error('fixedExecutor must be a selector string.');
       if (next.mode !== 'fixed') throw new Error('固定执行器仅在“固定执行器”模式生效；请同时切换模式。');
@@ -874,7 +884,7 @@ export function createRouterSettingsService({
       pending: {
         restartRequired: false,
         ...(stopResult === null ? {} : {backgroundStop: stopResult}),
-        message: stopResult?.message || '设置已保存。运行服务停止结果由后台生命周期状态确认；安装与 API 验证仍需单独报告。',
+        message: (!saved.settings.enabled && stopResult?.message) || '设置已保存。',
       },
     };
   }
@@ -898,7 +908,7 @@ export function createRouterSettingsService({
     const models = await nativeModels();
     const result = snapshotFor(
       {settings: saved.settings, sha256: saved.sha256},
-      stopResult?.message || (stopResult === false
+      (!saved.settings.enabled && stopResult?.message) || (!saved.settings.enabled && stopResult === false
         ? '设置已保存；后台空闲执行器停止未确认，生命周期状态需单独检查。'
         : '设置已保存。安装、重启和 API 验证状态由生命周期单独报告。'),
       {...capabilities, nativeModelsAvailable: models.length > 0, guardStatus: guardStatus || {state: 'unmanaged'}},

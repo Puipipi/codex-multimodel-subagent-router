@@ -1,5 +1,24 @@
 # 当前能力与证据边界
 
+## 2026-12-01 候选源码与上游对照
+
+桌面内置 CLI `0.171.0-alpha.13.2` 在独立配置目录中使用 GPT-6.2 Sol 的模型目录项和回环测试服务。默认候选配置向主模型提供 `spawn_agent`、`followup_task`、`send_message`、`list_agents`、`interrupt_agent`、`wait_agent` 六项协作工具。显式选择上游 v1 配置后，同一测试收到零项协作工具。两组测试均返回固定文本。复测命令为 `node tests/patchless-host-tools.mjs <桌面内置 CLI 绝对路径>`。
+
+| 上游快照 | 候选实现与验证范围 |
+| --- | --- |
+| [oil-oil/codex-deepseek-subagent · 978b079](https://github.com/oil-oil/codex-deepseek-subagent/tree/978b079524d22318625d14fe7d7f40cc8ec66fce) | 使用外部 provider、角色、模型目录及安装清单。保留父模型协作设置，v1 仅供显式对照。检查 SQLite 路由时同时验证宿主记录的父线程。 |
+| [HernanJiang/CodexRouter · b85175f](https://github.com/HernanJiang/CodexRouter/tree/b85175f97dc59c98a07c77fef9bfde2367c972d4) | 采用连续三轮检测。候选默认关闭拦截，显式启用时区分工具参数和完整输出，保留大小写、标点及结构变化。 |
+| [Yeachan-Heo/oh-my-codex · 91fd13c](https://github.com/Yeachan-Heo/oh-my-codex/tree/91fd13c0e11a042664f229b4f48e1528695b7f9d) | 参考持久撤销记录，在路由登记、网关续派和原生续问钩子检查已登记子代理权限。下方桌面宿主验收记录了撤销目标续用时的真实拦截。 |
+| [duolahypercho/codex-router · 8549189](https://github.com/duolahypercho/codex-router/tree/8549189105c64d22a0503c37bb73316a22edfbcb) | 累计输入预算追踪器保留为实验模块。正式网关默认保留工具输出原文，任务意图分类仅在显式传入任务文本时提供建议。 |
+
+设置页的“应用 API 配置”继续使用已批准 runtime 的安装和回滚流程。
+
+### 2026-12-01 桌面宿主验收
+
+- **零补丁子角色跨提供方派发失败。** 在独立配置中，桌面内置 app-server `0.171.0-alpha.13.2` 保留父模型的六项 v2 协作工具。原生 `spawn_agent` 创建一个子线程，父线程收到英文回传。SQLite 中的父线程、模型、`high` 推理强度及角色均符合预期，但子线程的 `model_provider` 是父提供方 `hook_fixture`。两个独立回环地址中，父地址收到该子模型的两次请求，角色声明的 `fixture_external` 地址收到零次。当前版本的 `codex-rs/core/src/agent/role.rs` 在应用角色覆盖时忽略 `model_provider`。预检停止，未向 DeepSeek 发送请求。
+- **候选 PreToolUse 拦截通过。** 仅在临时配置中审阅并批准该事件。宿主将撤销目标的实际工具名报告为 `collaborationfollowup_task`，`hook/completed` 返回 `source=plugin`、`status=blocked`，事件文件属于 `codex-multimodel-subagent-router@codex-multimodel-subagent-router`。模型端使用固定的本地回环响应。
+- **同工作线匹配输入对照完成一组。** 同一父线程和工作目录，两个原生 `gpt-6.2-astra` 子线程均使用 `medium`，收到相同任务文本并发送同一英文回传。续用整轮两次请求，未缓存输入 233 token，耗时 13.283 秒；新建整轮两次请求，未缓存输入 1,315 token，耗时 21.947 秒。计数取每次原生用量的输入减缓存输入，耗时取宿主轮次记录。工具输出 token 和实际账单金额无独立测量。
+
 历史安装基线日期：2026-11-14；本次源码更新：2026-11-15，候选版本：0.13.1。证据分层，不把旧补丁记录当作当前运行能力。
 
 | 层级 | 已有证据 | 结论与边界 |
@@ -20,6 +39,6 @@
 
 ## 本次提示与电脑模型设置
 
-源码与隔离测试覆盖：每个新宿主 turn 的短分工上下文、同 turn 事件/并发去重、路由变化独立提示、旧 state 补提醒、无 turn_id 保守兼容、agent_id/default/同模型 child 抑制及 off 优先。只保留最近 turn 的去重记录；任意乱序旧事件不承诺 exactly-once。上下文是软约束，不会自动 spawn，不能保证主智能体每次委派；持久写入至 stdout 之间仍有终止窗口，写入不代表模型已收到。
+路由提示由 UserPromptSubmit 触发。仅创建或续用子代理时，PreToolUse 才会补发当轮遗漏的提示。普通工具不启动该插件的 PreToolUse 命令。源码与隔离测试覆盖：每个新宿主 turn 的短分工上下文、同 turn 事件/并发去重、路由变化独立提示、旧 state 补提醒、无 turn_id 保守兼容、agent_id/default/同模型 child 抑制及 off 优先。只保留最近 turn 的去重记录；任意乱序旧事件不承诺 exactly-once。上下文是软约束，不会自动 spawn，不能保证主智能体每次委派；持久写入至 stdout 之间仍有终止窗口，写入不代表模型已收到。
 
-`computerUseExecutor` 默认 `inherit`，可保存当前目录的精确原生模型；电脑任务使用 `route --task-kind computer-use`，off 和一次性显式选择优先，之后才是专用模型与普通继承路由。API/gateway 及缺失模型明确不可用，不静默换模型；目录可选不代表已验证电脑操作能力。设置 read/update/save、UI 中英文本和收集路径已由隔离测试覆盖；本轮未做真实电脑操作、宿主分工送达或新版本 GUI 验收。
+`computerUseExecutor` 默认 `inherit`，可选 `off` 单独关闭电脑子代理派发，也可保存当前目录的精确原生模型；电脑任务使用 `route --task-kind computer-use`，off 和一次性显式选择优先，之后才是专用模型与普通继承路由。API/gateway 及缺失模型明确不可用，不静默换模型；目录可选不代表已验证电脑操作能力。设置 read/update/save、UI 中英文本和收集路径已由隔离测试覆盖；本轮未做真实电脑操作、宿主分工送达或新版本 GUI 验收。

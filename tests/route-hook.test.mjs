@@ -9,14 +9,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decideRoute } from '../scripts/route.mjs';
+import { NativeTasks } from '../scripts/native-state.mjs';
 import {
-  buildNotification, handleHook, isChildExecutor, notificationKey,
+  buildDelegationReminder, buildNotification, handleHook, isChildExecutor, notificationKey,
 } from '../scripts/route-hook.mjs';
-import { createApiProfile } from '../scripts/native-api-settings.mjs';
+import { createApiProfile, defaultRouterSettingsPath } from '../scripts/native-api-settings.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const hookPath = path.join(repoRoot, 'scripts', 'route-hook.mjs');
 const shanghai = '+08:00';
+const roleReminder = buildDelegationReminder();
+assert.match(roleReminder, /worker 负责修改\/构建\/测试/);
+assert.match(roleReminder, /explorer 负责只读搜索\/审阅/);
+assert.match(roleReminder, /模型\/provider\/agent_type 仍按路由结果/);
+assert.match(roleReminder, /Codex followup_task 只接受目标和消息/);
+assert.match(roleReminder, /小型常规工作优先由主会话完成/);
 const priorCodexHome = process.env.CODEX_HOME;
 const priorLocalAppData = process.env.LOCALAPPDATA;
 process.env.CODEX_HOME = path.join(os.tmpdir(), `route-hook-test-codex-home-${process.pid}`);
@@ -37,6 +44,48 @@ process.on('exit', () => {
   }
 });
 let checks = 0;
+
+// A follow-up hook shares one native task snapshot for target authorization
+// and current-thread child detection.
+{
+  const stateDir = await mkdtemp(path.join(repoRoot, '.test-route-hook-native-snapshot-'));
+  const state = new NativeTasks({stateDir});
+  const parent = 'snapshot-parent';
+  await state.begin({parentThreadId: parent, childThreadId: 'snapshot-child'});
+  const originalRead = NativeTasks.prototype._read;
+  let reads = 0;
+  NativeTasks.prototype._read = async function countedRead(...args) {
+    if (this.stateDir === stateDir) reads += 1;
+    return originalRead.apply(this, args);
+  };
+  try {
+    const result = await handleHook({
+      input: {...inputFor(parent, 'PreToolUse'), thread_id: parent,
+        tool_input: {target: 'snapshot-child', message: 'continue'}},
+      now: new Date(`2026-10-19T12:00:00${shanghai}`),
+      hookStateDir: path.join(stateDir, 'hooks'),
+      overrideStateDir: isolatedOverrideDir,
+      poolStateDir: stateDir,
+      routerSettings: {schemaVersion: 1, mode: 'fixed', fixedExecutor: 'luna'},
+    });
+    equal(reads, 2, 'first follow-up notice uses one authority/child snapshot plus one separate roster snapshot');
+    ok(result.reason !== 'followup_authority_denied', 'registered child remains an authorized follow-up target');
+    const repeat = await handleHook({
+      input: {...inputFor(parent, 'PreToolUse'), thread_id: parent,
+        tool_input: {target: 'snapshot-child', message: 'continue'}},
+      now: new Date(`2026-10-19T12:00:00${shanghai}`),
+      hookStateDir: path.join(stateDir, 'hooks'),
+      overrideStateDir: isolatedOverrideDir,
+      poolStateDir: stateDir,
+      routerSettings: {schemaVersion: 1, mode: 'fixed', fixedExecutor: 'luna'},
+    });
+    equal(repeat.output, null, 'unchanged follow-up hook remains silent');
+    equal(reads, 3, 'unchanged repeat checks authority and child status once without rebuilding the roster');
+  } finally {
+    NativeTasks.prototype._read = originalRead;
+    await rm(stateDir, {recursive: true, force: true});
+  }
+}
 
 function equal(actual, expected, message) {
   assert.equal(actual, expected, message);
@@ -63,6 +112,7 @@ function inputFor(sessionId, event = 'UserPromptSubmit', model = 'gpt-6.1-sol') 
     session_id: sessionId,
     cwd: repoRoot,
     hook_event_name: event,
+    ...(event === 'PreToolUse' ? {tool_name: 'collaborationfollowup_task'} : {}),
     model,
   };
 }
@@ -616,9 +666,58 @@ const hookCommand = 'node "${PLUGIN_ROOT}/scripts/route-hook.mjs"';
 const config = JSON.parse(readFileSync(path.join(repoRoot, 'hooks', 'hooks.json'), 'utf8'));
 equal(config.hooks?.UserPromptSubmit?.[0]?.hooks?.[0]?.command, hookCommand, 'UserPromptSubmit uses the quoted plugin-root command');
 equal(config.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command, hookCommand, 'PreToolUse uses the quoted plugin-root command');
-equal(config.hooks.PreToolUse[0].matcher, '*', 'PreToolUse covers every tool');
+const preToolMatcher = new RegExp(config.hooks.PreToolUse[0].matcher);
+for (const name of ['Agent', 'spawn_agent', 'followup_task', ...['', '.', ':', '/', '_', '-', '__', '::']
+  .flatMap(separator => ['spawn_agent', 'followup_task'].map(tool => 'collaboration' + separator + tool))]) {
+  ok(preToolMatcher.test(name), 'host matcher selects ' + name);
+  const result = await handleHook({input: {hook_event_name: 'PreToolUse', tool_name: name}});
+  equal(result.reason, 'missing_session', 'handler admits ' + name);
+}
+for (const name of [undefined, 'Bash', 'Read', 'apply_patch', 'functions.exec_command', 'other.spawn_agent',
+  'notcollaborationfollowup_task', 'spawn_agent_extra', 'collaborationwait_agent']) {
+  equal(preToolMatcher.test(name ?? ''), false, 'host skips unrelated tool ' + name);
+  const result = await handleHook({input: {hook_event_name: 'PreToolUse', session_id: 'ordinary', tool_name: name},
+    routerSettings: {schemaVersion: -1}});
+  equal(result.reason, 'unrelated_tool', 'handler skips unrelated tool ' + name);
+  equal(result.output, null, 'unrelated tool produces no hook response');
+}
 equal(config.hooks.UserPromptSubmit[0].hooks[0].timeout, 10, 'hook timeout is bounded');
 equal(config.hooks.PreToolUse[0].hooks[0].additionalContextLimit, 2000, 'hook context is bounded');
+
+const startupFixture = await mkdtemp(path.join(os.tmpdir(), 'router-start-hook-'));
+try {
+  const scriptPath = path.join(repoRoot, 'scripts', 'subagent-start-hook.mjs');
+  const env = {LOCALAPPDATA: startupFixture};
+  const settingsPath = defaultRouterSettingsPath(env);
+  const payload = {...inputFor('parent-session', 'SubagentStart'), agent_id: 'child', agent_type: 'default', turn_id: 'child-turn'};
+  const run = args => runHookProcess({scriptPath, stdin: true, env, ...args});
+  const started = await run({input: payload});
+  equal(started.status, 0, 'native startup hook exits successfully');
+  equal(started.stderr, '', 'native startup hook emits no diagnostics');
+  const output = JSON.parse(started.stdout).hookSpecificOutput;
+  equal(output.hookEventName, 'SubagentStart', 'startup context uses the native child event');
+  const instruction = (await readFile(path.join(repoRoot, 'references', 'execution.md'), 'utf8')).match(/^Send the final result or blocker .*$/m)[0].trim();
+  equal(output.additionalContext, instruction, 'hook and parent fallback give the same instruction');
+  ok(output.additionalContext.includes('Skip visible opening and progress prose; use English native messages to the parent as needed.'), 'child stays silent in its panel while retaining native communication');
+  for (const args of [
+    {input: {...payload, hook_event_name: 'PostCompact'}},
+    {input: {...payload, agent_id: ' '}},
+    {raw: '{bad json'},
+  ]) {
+    const ignored = await run(args);
+    equal(ignored.status, 0, 'irrelevant or malformed startup input is allowed silently');
+    equal(ignored.stdout + ignored.stderr, '', 'irrelevant or malformed input does not inject context');
+  }
+  await mkdir(path.dirname(settingsPath), {recursive: true});
+  for (const settings of ['{"schemaVersion":1,"enabled":false}', '{bad json']) {
+    await writeFile(settingsPath, settings);
+    const ignored = await run({input: payload});
+    equal(ignored.status, 0, 'disabled or unreadable settings allow native startup');
+    equal(ignored.stdout + ignored.stderr, '', 'disabled or unreadable settings produce no startup context');
+  }
+} finally {
+  await rm(startupFixture, {recursive: true, force: true});
+}
 
 // The command must work from the plugin root rather than the user's workspace,
 // including a plugin path with spaces. Copy the route runtime dependency set
@@ -758,13 +857,13 @@ try {
   });
   await writeFile(stateFile(turnDir, 'turn-chat'), JSON.stringify({version: 1, lastNotifiedKey: 'valley|deepseek|schedule'}));
   let result = await invoke('turn-1');
-  ok(result.output?.hookSpecificOutput.additionalContext.includes('先 route'), 'first turn receives delegation reminder');
+  ok(result.output?.hookSpecificOutput.additionalContext.includes('小型常规工作优先由主会话完成'), 'first turn receives delegation reminder');
   ok(!result.output.hookSpecificOutput.additionalContext.includes('路由：'), 'legacy state without reminder field gets reminder even when route is unchanged');
   ok(result.output.hookSpecificOutput.additionalContext.includes('route --task-kind computer-use'), 'computer use has its own route lookup');
   equal((await invoke('turn-1', 'PreToolUse')).output, null, 'submission suppresses same-turn tool reminder');
   equal((await invoke('turn-1')).output, null, 'duplicate submission stays silent');
   result = await invoke('turn-2');
-  ok(result.output?.hookSpecificOutput.additionalContext.includes('先 route'), 'second turn reminds despite unchanged route');
+  ok(result.output?.hookSpecificOutput.additionalContext.includes('小型常规工作优先由主会话完成'), 'second turn reminds despite unchanged route');
   ok(!result.output.hookSpecificOutput.additionalContext.includes('路由：'), 'unchanged route omits full status');
   result = await invoke('turn-3', 'PreToolUse');
   ok(result.output, 'tool event fills missing submission');
@@ -790,7 +889,7 @@ try {
   ok(!result.output.hookSpecificOutput.additionalContext.includes('先 route'), 'off does not request delegation');
   equal((await invoke('off-turn-2', 'UserPromptSubmit', {}, off)).output, null, 'off remains silent across turns');
   const legacyInput = {...inputFor('legacy-turn-chat'), turn_id: undefined};
-  const legacy = event => handleHook({input: {...legacyInput, hook_event_name: event}, now,
+  const legacy = event => handleHook({input: {...legacyInput, hook_event_name: event, tool_name: 'followup_task'}, now,
     hookStateDir: turnDir, overrideStateDir: isolatedOverrideDir});
   ok((await legacy('UserPromptSubmit')).output, 'legacy payload gets initial context');
   equal((await legacy('UserPromptSubmit')).output, null, 'legacy submission conservatively deduplicates');

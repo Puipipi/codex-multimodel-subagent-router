@@ -12,6 +12,7 @@ import {
   responsesRequestToChat,
 } from "./native-api-protocol.mjs";
 import { isOfficialDeepSeekProfile } from "./native-api-settings.mjs";
+import { ageOldToolResults, detectRepetitionLoop } from "./gateway-guards.mjs";
 
 const HOP_HEADERS = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
@@ -119,6 +120,8 @@ export function createNativeApiGateway({
   logger = console,
   health = null,
   onShutdown = null,
+  repetitionGuard = false,
+  toolResultAging = null,
 } = {}) {
   if (typeof resolveProfile !== "function") throw new TypeError("resolveProfile is required");
   if (typeof resolveAuth !== "function") throw new TypeError("resolveAuth is required");
@@ -179,15 +182,29 @@ export function createNativeApiGateway({
       const base = validateProfile(profile, route.profileId);
       if (body?.model !== profile.model) throw new NativeApiProtocolError("Request model does not match the selected profile.", { status: 400, code: "model_mismatch" });
 
+      if (repetitionGuard) {
+        const loop = detectRepetitionLoop(body);
+        if (loop) {
+          throw new NativeApiProtocolError(
+            `Detected ${loop.turns} identical consecutive assistant/tool cycles; aborting runaway loop.`,
+            { status: 422, code: "repetition_loop_detected" },
+          );
+        }
+      }
+
+      const effectiveBody = toolResultAging?.enabled
+        ? ageOldToolResults(body, toolResultAging).body
+        : body;
+
       let outgoing;
       let toolMap = new Map();
       if (profile.protocol === "responses") {
         const normalized = isOfficialDeepSeekProfile(profile)
-          ? normalizeOfficialDeepSeekResponsesRequest(body, profile)
-          : normalizeNativeAgentMessages(body);
+          ? normalizeOfficialDeepSeekResponsesRequest(effectiveBody, profile)
+          : normalizeNativeAgentMessages(effectiveBody);
         outgoing = Buffer.from(JSON.stringify(normalized));
       } else {
-        const converted = responsesRequestToChat(body, profile);
+        const converted = responsesRequestToChat(effectiveBody, profile);
         outgoing = Buffer.from(JSON.stringify(converted.body));
         toolMap = converted.toolMap;
       }

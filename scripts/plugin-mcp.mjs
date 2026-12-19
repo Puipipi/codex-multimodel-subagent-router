@@ -11,10 +11,11 @@ import {
   createRouterSettingsService,
 } from './router-settings-mcp.mjs';
 import {resolveStateDir} from './plugin-state.mjs';
+import {ROUTER_VERSION as VERSION} from './router-identity.mjs';
+import {SWARM_TOOL, swarmBoard} from './swarm-board.mjs';
 
-const VERSION = '0.13.1';
 const PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
-export const TOOLS = ROUTER_SETTINGS_TOOLS;
+export const TOOLS = [...ROUTER_SETTINGS_TOOLS, SWARM_TOOL];
 const TOOL_BY_NAME = new Map(TOOLS.map(tool => [tool.name, tool]));
 
 export function sanitizeError(message) {
@@ -119,6 +120,10 @@ export function createPluginMcp({
       const tool = TOOL_BY_NAME.get(params.name);
       if (!tool) throw new Error(`Unknown tool: ${params.name}`);
       const args = params.arguments ?? {};
+      if (tool === SWARM_TOOL) {
+        const payload = await swarmBoard(args, {threadId:trustedThreadId(params),stateDir:resolvedStateDir,settingsPath});
+        return {jsonrpc:'2.0',id,result:{content:[{type:'text',text:JSON.stringify(payload)}],structuredContent:payload}};
+      }
       let context = {};
       try { context = {threadId: trustedThreadId(params)}; } catch { /* Settings remain usable without current-chat metadata. */ }
       const {payload, text} = await routerSettings.callTool(tool.name, args, context);
@@ -131,11 +136,15 @@ export function createPluginMcp({
   return {handle, routerSettings};
 }
 
-async function main() {
-  const server = createPluginMcp({
+export function createInstalledPluginMcp() {
+  return createPluginMcp({
     getExecutorStatus: getNativeApiExecutorStatus,
     applyApiConfiguration: applyNativeApiConfiguration,
   });
+}
+
+async function main() {
+  const server = createInstalledPluginMcp();
   const write = value => process.stdout.write(`${JSON.stringify(value)}\n`);
   const lines = createInterface({input: process.stdin});
   lines.on('line', line => {

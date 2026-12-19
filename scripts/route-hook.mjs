@@ -8,7 +8,7 @@
  * - It evaluates the published schedule at hook time. There is no timer, so an
  *   idle chat is never woken and no stale backlog is queued.
  * - It adds one short delegation reminder per host turn_id, independently of
- *   route changes. UserPromptSubmit normally wins; PreToolUse can fill a missed
+ *   route changes. UserPromptSubmit normally wins; a spawn or follow-up can fill a missed
  *   submission. Legacy payloads without turn_id retain change-only notices.
  *   Atomic per-session state and a lock deduplicate concurrent events.
  *
@@ -23,7 +23,7 @@
  *   to the hook `session_id`. Hook notification state always uses the hook
  *   `session_id`.
  * - `additionalContext` is model-visible context, not a guaranteed UI banner.
- *   It is delivered on the next UserPromptSubmit or PreToolUse event, so an
+ *   It is delivered on the next submission, spawn or follow-up, so an
  *   idle chat receives nothing until the user or a tool resumes work.
  * - The notice reports the router's schedule decision. It does not verify the
  *   configured DSH provider/model or that the official DeepSeek endpoint is in
@@ -35,11 +35,26 @@ import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/prom
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decideRoute } from './route.mjs';
-import { loadRouterSettings, validateRouterSettings } from './native-api-settings.mjs';
-import { NativeTasks } from './native-state.mjs';
 
 const SUPPORTED_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse']);
+// Agent is a host matcher alias for spawn_agent. V2 also sends flattened names.
+const DELEGATION_TOOL = /^(?:collaboration(?:__|::|[.:/_-])?)?(spawn_agent|followup_task)$/;
+function delegationTool(toolName) {
+  if (toolName === 'Agent') return 'spawn_agent';
+  return typeof toolName === 'string' ? DELEGATION_TOOL.exec(toolName)?.[1] : undefined;
+}
+
+export function isSpawnAgentTool(toolName) {
+  return delegationTool(toolName) === 'spawn_agent';
+}
+
+async function loadSlotPoolModule() {
+  try {
+    return await import('./native-slot-pool.mjs');
+  } catch {
+    return null;
+  }
+}
 const STATE_VERSION = 1;
 const LOCK_TIMEOUT_MS = 750;
 const LOCK_STALE_MS = 30_000;
@@ -103,7 +118,7 @@ export function buildNotification(route, at) {
 }
 
 export function buildDelegationReminder() {
-  return '项目批量搜索/读取/修改/测试先 route 并委派；主控只管规则、拆分、关键 diff/证据审阅。电脑操作先 route --task-kind computer-use。问答、用户关闭/待命优先；child 不递归。软提示，不自动 spawn。';
+  return '小型常规工作优先由主会话完成；只在并行确有价值且执行器已选定时才考虑派发。需要派发时运行 node scripts/route.mjs --json（用当前已安装 Skill 的固定入口 ~/.codex/skills/codex-multimodel-subagent-router/scripts/route.mjs；Windows 用 USERPROFILE 下的该目录，勿沿用历史版本缓存绝对路径），并按 native_spawn 的精确执行器参数操作。职能角色与执行器分开：worker 负责修改/构建/测试，explorer 负责只读搜索/审阅；computer-use 只用于实际桌面/浏览器操作，先运行 route --task-kind computer-use 并遵守 computer-use skill。用 --slot 选择职能槽位，模型/provider/agent_type 仍按路由结果，不把 worker/explorer 当作模型。使用按项目和职责固定的 task_name workstream_<project>_<role>。开发版本、分支、目录和子任务变化只写在任务消息里。同一父会话和项目应续派给原职责代理，保留其 target 和登记；更换目录时核对项目映射和本轮权限。模型切换不会改变已有 child；Codex followup_task 只接受目标和消息，不能原地换模型。同 workstream 路由模型不一致时不要 spawn 替代者，先报告并让主会话明确选择。notLoaded 不代表已关闭。核对宿主最后一轮已结束、模型与权限一致后，对原目标续派一次；失败保留原始报错，不自动补建。多方协作使用 router_swarm_board，按原登记人分配范围、禁区和验收条件。原 worker 提交证据，独立 explorer 或主会话验收，返工回原人。无事等待，不轮询。问答、用户关闭/待命优先；child 不递归。';
 }
 
 /**
@@ -114,7 +129,7 @@ export function isChildExecutor(input, apiProfiles = {}) {
   if (typeof input?.agent_id === 'string' && input.agent_id.trim()) return true;
   for (const key of ['agent_type', 'agent_role', 'subagent_type']) {
     const value = input?.[key];
-    if (typeof value === 'string' && (/luna|deepseek|subagent/i.test(value) || /^native_api_[a-f0-9]{24}$/.test(value))) return true;
+    if (typeof value === 'string' && (/luna|deepseek|subagent/i.test(value) || /^native_api_[a-f0-9]{24}$/.test(value) || /^router_[a-z0-9_]+$/.test(value))) return true;
   }
   return false;
 }
@@ -222,35 +237,273 @@ export async function handleHook({
   routerSettings,
   settingsPath,
   guardStatus,
+  poolStateDir,
+  includeSqlite = true,
 } = {}) {
   const event = input?.hook_event_name;
   if (!SUPPORTED_EVENTS.has(event)) return { output: null, reason: 'unsupported_event' };
+  const tool = event === 'PreToolUse' ? delegationTool(input?.tool_name) : undefined;
+  if (event === 'PreToolUse' && !tool) return { output: null, reason: 'unrelated_tool' };
   const sessionId = typeof input?.session_id === 'string' ? input.session_id.trim() : '';
   if (!sessionId) return { output: null, reason: 'missing_session' };
   if (isChildExecutor(input)) return { output: null, reason: 'child_executor' };
+  const [settingsModule, nativeStateModule] = await Promise.all([
+    import('./native-api-settings.mjs'),
+    import('./native-state.mjs'),
+  ]);
+  const { loadRouterSettings, validateRouterSettings } = settingsModule;
+  const { NativeTasks } = nativeStateModule;
   const settings = routerSettings === undefined
     ? await loadRouterSettings(settingsPath)
     : validateRouterSettings(routerSettings);
   const recordedThreadId = [input?.thread_id, input?.threadId, sessionId]
     .find(value => typeof value === 'string' && value.trim());
-  if (recordedThreadId && await new NativeTasks().hasChild(recordedThreadId.trim())) {
+  const nativeTasks = new NativeTasks({ stateDir: poolStateDir });
+  const computerUseOff = settings.enabled && settings.computerUseExecutor === 'off';
+  const denyComputerUse = () => ({reason: 'computer_use_disabled', output: {hookSpecificOutput: {
+    hookEventName: event, permissionDecision: 'deny',
+    permissionDecisionReason: '电脑操作子代理派发已关闭。请勿新建或续派专用电脑操作子代理。',
+  }}});
+  if (computerUseOff && tool === 'spawn_agent') {
+    const {inferSlot} = await import('./native-slot-pool.mjs');
+    const args = input.tool_input ?? {};
+    if (inferSlot({taskName: args.task_name, agentRole: args.agent_type, model: args.model}) === 'computer-use') {
+      return denyComputerUse();
+    }
+  }
+  let currentThreadIsChild = false;
+  let nativeSnapshotChecked = false;
+  if (settings.enabled && tool === 'followup_task'
+      && typeof input.tool_input?.target === 'string' && recordedThreadId) {
+    try {
+      currentThreadIsChild = await nativeTasks.checkFollowupTargetAndChild(
+        recordedThreadId.trim(), input.tool_input.target.trim(), recordedThreadId.trim(),
+        {computerUseOff},
+      );
+      nativeSnapshotChecked = true;
+    } catch (error) {
+      if (error.code === 'COMPUTER_USE_DISABLED') return denyComputerUse();
+      const reason = '无法确认该子代理的续用权限。请核对归属和撤销记录。';
+      return {reason: 'followup_authority_denied', output: {hookSpecificOutput: {
+        hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: reason,
+      }}};
+    }
+  }
+  if (!nativeSnapshotChecked && recordedThreadId) {
+    try {
+      currentThreadIsChild = await nativeTasks.hasChild(recordedThreadId.trim());
+    } catch (error) {
+      if (event === 'PreToolUse' && tool === 'spawn_agent' && settings.enabled
+          && settings.newChildBudget !== null && settings.newChildBudget !== undefined) {
+        const msg = `[codex-multimodel-subagent-router] [new_child_budget_reservation_failed] 无法确认父会话登记状态，已按配置的累计上限阻止派发（${error.message}）。`;
+        return {reason: 'new_child_budget_reservation_failed', newChildBudgetAction: 'deny', output: {hookSpecificOutput: {
+          hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+        }}};
+      }
+      throw error;
+    }
+  }
+  if (currentThreadIsChild) {
     return {output: null, reason: 'child_executor'};
   }
 
+  const { decideRoute } = await import('./route.mjs');
   const at = now instanceof Date ? now : new Date(now);
   if (!Number.isFinite(at.getTime())) throw new Error('Invalid hook clock');
   const routeSessionId = typeof overrideSessionId === 'string' && overrideSessionId.trim()
     ? overrideSessionId.trim()
     : sessionId;
-  const route = await decideRoute({
-    at,
-    sessionId: routeSessionId,
-    mainModel: typeof input?.model === 'string' ? input.model : undefined,
-    currentModelThreadId: recordedThreadId?.trim(),
-    guardStatus,
-    stateDir: resolveOverrideStateDir(overrideStateDir),
-    routerSettings: settings,
-  });
+  let route;
+  try {
+    route = await decideRoute({
+      at,
+      sessionId: routeSessionId,
+      mainModel: typeof input?.model === 'string' ? input.model : undefined,
+      currentModelThreadId: recordedThreadId?.trim(),
+      guardStatus,
+      stateDir: resolveOverrideStateDir(overrideStateDir),
+      routerSettings: settings,
+    });
+  } catch (error) {
+    if (event === 'PreToolUse' && tool === 'spawn_agent' && settings.enabled
+        && settings.newChildBudget !== null && settings.newChildBudget !== undefined) {
+      const msg = `[codex-multimodel-subagent-router] 路由器无法确认本次新建请求的执行器，已按配置的累计上限阻止派发（${error.message}）。`;
+      return {reason: 'new_child_budget_reservation_failed', newChildBudgetAction: 'deny', output: {hookSpecificOutput: {
+        hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+      }}};
+    }
+    throw error;
+  }
+
+  // PreToolUse spawn_agent / collaborationspawn_agent reuse guard:
+  // If an idle warm slot already exists for this (slot, model), steer the parent
+  // to reuse it via followup_task instead of spawning a one-shot cold child.
+  let newChildBudgetAction = null;
+  let budgetReservation = null;
+  if (tool === 'spawn_agent' && route.executor !== 'off') {
+    const poolMod = await loadSlotPoolModule();
+    if (poolMod) {
+      const toolInput = input?.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
+      const requestedModel = (typeof toolInput.model === 'string' && toolInput.model.trim())
+        || route.native_spawn?.model
+        || route.native_spawn?.resolved_model
+        || null;
+      const requestedSlot = poolMod.inferSlot({
+        agentRole: typeof toolInput.agent_type === 'string' ? toolInput.agent_type : null,
+        model: requestedModel,
+        taskName: typeof toolInput.task_name === 'string' ? toolInput.task_name : null,
+      });
+      const hookWorkspace = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : null;
+      const alloc = await poolMod.resolveSlotAllocation({
+        parentThreadId: recordedThreadId?.trim() || sessionId,
+        workspace: hookWorkspace,
+        projectWorkspaces: settings.projectWorkspaces,
+        workstream: toolInput.task_name,
+        slot: requestedSlot,
+        role: typeof toolInput.agent_type === 'string' ? toolInput.agent_type : null,
+        executor: route.executor,
+        model: requestedModel,
+        profileId: route.profileId,
+        stateDir: poolStateDir,
+        now: at,
+        includeSqlite,
+      }).catch(() => null);
+      if (alloc?.action === 'spawn_agent' && toolInput.task_name !== alloc.recommended_task_name) {
+        const msg = '[codex-multimodel-subagent-router] Use the stable project and role task_name ' +
+          alloc.recommended_task_name + '. Put the release, branch, directory, and task details in message.';
+        return {reason: 'stable_project_task_name_required', route, slotAllocation: alloc, output: {hookSpecificOutput: {
+          hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+        }}};
+      }
+      if (alloc?.action === 'report_parent_path_collision') {
+        const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
+        const msg = `[codex-multimodel-subagent-router] 已阻止创建重复的原生子代理路径 ${toolInput.task_name}。同一父会话已在 ${alloc.existing_workspace || '其他工作区'} 登记 ${target}（${alloc.existing_role || alloc.existing_slot || '角色未知'}，${alloc.existing_model || '模型未知'}）。请使用原工作线和匹配的续用权限，或先由主会话选定新的 task_name。`;
+        return {reason: alloc.reason, route, slotAllocation: alloc, output: {hookSpecificOutput: {
+          hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+        }}};
+      }
+      if (alloc?.action === 'spawn_agent' && requestedSlot === 'explorer' && !toolInput.agent_type
+          && !route.native_spawn?.agent_type && toolInput.task_name?.endsWith('_explorer')) {
+        const msg = '[codex-multimodel-subagent-router] 首次新建只读代理需显式指定 agent_type="explorer"。保留原 task_name、执行器和模型。';
+        return {reason:'explorer_role_required', route, slotAllocation:alloc, output:{hookSpecificOutput:{
+          hookEventName:event, additionalContext:msg, permissionDecision:'deny', permissionDecisionReason:msg,
+        }}};
+      }
+      if (alloc?.action === 'followup_task' && alloc.reuse_child_thread_id) {
+        const target = alloc.reuse_agent_path || alloc.reuse_child_thread_id;
+        const heat = alloc.cache_hot ? '热缓存' : '暖上下文';
+        const originalWorkstream = alloc.reuse_workstream || toolInput.task_name;
+        const usage = Number.isInteger(alloc.completed_turns) ? `宿主已完成 ${alloc.completed_turns} 轮` : '实际轮数待宿主核实';
+        const msg = alloc.cross_workstream_reuse
+          ? `[codex-multimodel-subagent-router] 已阻止为新标签 ${toolInput.task_name || '(未命名)'} 创建额外子代理。同一父会话已有兼容的空闲 ${requestedSlot} 子代理 ${target}，原 workstream 为 ${originalWorkstream}（${alloc.existing_model || requestedModel || 'same'}，${heat}，${usage}）。确认宿主目标空闲且权限匹配后，对原 target 使用 followup_task，仅发送任务增量（含开发版本和实际工作目录）并保留原 workstream 与登记。`
+          : `[codex-multimodel-subagent-router] 已阻止为同 workstream 重复创建子代理。当前工作区的 ${requestedSlot} 工作线 ${toolInput.task_name} 已有可复用子代理 ${target}（${alloc.model || 'same'}，${heat}，${usage}）。确认原生宿主中的目标空闲、可续用且权限匹配后，使用 followup_task 并只发送任务增量。需要并行或更换职责时，请先向主会话说明并使用独立工作线。`;
+        return {
+          output: {
+            hookSpecificOutput: {
+              hookEventName: event,
+              additionalContext: msg,
+              permissionDecision: 'deny', permissionDecisionReason: msg,
+            },
+          },
+          route,
+          slotAllocation: alloc,
+          reason: alloc.cross_workstream_reuse ? 'compatible_chat_pool_reuse_required' : 'same_workstream_reuse_required',
+        };
+      }
+      if (alloc?.action === 'report_model_switch_unavailable') {
+        const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
+        const lane = alloc.cross_workstream_reuse ? `原 workstream ${alloc.reuse_workstream}` : `workstream ${toolInput.task_name}`;
+        const msg = `[codex-multimodel-subagent-router] 已阻止创建替代子代理。${lane} 已绑定 ${requestedSlot} 子代理 ${target}（${alloc.existing_model || '模型未知'}），当前路由选择 ${requestedModel || route.executor}。Codex followup_task 只接受目标和消息，不支持原地换模型。请由主会话明确选择继续原绑定或另开独立工作线；不要自动替换，也不要把新模型任务发给旧绑定。`;
+        return {
+          output: {
+            hookSpecificOutput: {
+              hookEventName: event,
+              additionalContext: msg,
+              permissionDecision: 'deny', permissionDecisionReason: msg,
+            },
+          },
+          route,
+          slotAllocation: alloc,
+          reason: 'model_mismatch_no_inplace_switch',
+        };
+      }
+      if (alloc?.action === 'report_existing_child_unconfirmed') {
+        if (alloc.reason === 'registry_unavailable' || alloc.reason === 'host_inventory_unavailable') {
+          const msg = '[codex-multimodel-subagent-router] 当前无法确认宿主工作线登记。请从宿主核对该工作线后再派发。';
+          return {reason: alloc.reason, route, slotAllocation: alloc, output: {hookSpecificOutput: {
+            hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+          }}};
+        }
+        const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
+        const msg = alloc.reason === 'host_turn_unconfirmed'
+          ? `[codex-multimodel-subagent-router] 核对 ${target} 的最后一轮 ${alloc.last_turn_id}。索引可能滞后，确认该轮已结束、归属和权限匹配后才续派原代理。notLoaded 不代表已关闭，禁止自动补建。`
+          : alloc.reason === 'historical_workstream_unconfirmed'
+          ? '[codex-multimodel-subagent-router] 宿主已有该职责的子代理记录。先核对其身份并补登记，再续派原代理。'
+          : target
+          ? `[codex-multimodel-subagent-router] 已阻止为同工作线创建替代子代理。路由器已登记子代理 ${target}，但当前无法确认其续用资格或执行器绑定。请主会话先核实归属、权限和绑定，不能自动新建替代者。`
+          : '[codex-multimodel-subagent-router] 检测到同工作线存在历史子代理记录，但宿主身份或权限未确认。请主会话核实；该记录本身不能授权续用，也不能据此自动新建替代者。';
+        return {
+          output: {hookSpecificOutput: {
+            hookEventName: event, additionalContext: msg,
+            permissionDecision: 'deny', permissionDecisionReason: msg,
+          }},
+          route, slotAllocation: alloc,
+          reason: 'same_workstream_child_unconfirmed',
+        };
+      }
+      if (alloc?.action === 'wait_existing_child') {
+        const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
+        const sameWorkstream = alloc.same_workstream === true;
+        const modelChanged = requestedModel && alloc.existing_model && requestedModel !== alloc.existing_model;
+        const msg = sameWorkstream && modelChanged
+          ? `[codex-multimodel-subagent-router] 已阻止为同工作线 ${toolInput.task_name} 新建替代子代理。已有 ${requestedSlot} 子代理 ${target} 仍在运行，绑定模型为 ${alloc.existing_model}，当前路由选择 ${requestedModel}。Codex followup_task 不支持原地换模型。请告知主会话，由其明确选择等待后按原绑定继续，或将新模型任务作为独立工作线处理。`
+          : sameWorkstream
+            ? `[codex-multimodel-subagent-router] 已阻止为同工作线 ${toolInput.task_name} 新建重复子代理。已有 ${requestedSlot} 子代理 ${target} 仍在运行；请等待它完成后再向同一目标 followup_task。`
+          : `[codex-multimodel-subagent-router] 当前工作区的 ${requestedSlot} 子代理 ${target} 仍在运行中，请先等待该槽位完成，再决定是否继续派发。`;
+        return {
+          output: {
+            hookSpecificOutput: {
+              hookEventName: event,
+              additionalContext: msg,
+              permissionDecision: 'deny', permissionDecisionReason: msg,
+            },
+          },
+          route,
+          slotAllocation: alloc,
+          reason: 'single_concurrency_slot_busy',
+        };
+      }
+    }
+  }
+
+  if (event === 'PreToolUse' && tool === 'spawn_agent' && settings.enabled
+      && settings.newChildBudget !== null && settings.newChildBudget !== undefined) {
+    const rawToolUseId = typeof input?.tool_use_id === 'string' ? input.tool_use_id.trim() : '';
+    try {
+      const { reserveChildBudget } = await import('./native-child-budget.mjs');
+      const reservation = await reserveChildBudget({
+        parentThreadId: recordedThreadId?.trim() || sessionId,
+        toolUseId: rawToolUseId,
+        budget: settings.newChildBudget,
+        stateDir: poolStateDir,
+      });
+      if (!reservation.allowed) {
+        const msg = `[codex-multimodel-subagent-router] [new_child_budget_exhausted] count=${reservation.count}/${reservation.budget}。已达到此父会话的新建子代理累计上限，请复用兼容的空闲子代理、等待等效忙碌槽位，或由主会话调整设置。`;
+        return {route, reason: 'new_child_budget_exhausted', newChildBudgetAction: 'deny', output: {hookSpecificOutput: {
+          hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+        }}};
+      }
+      newChildBudgetAction = 'admitted';
+      budgetReservation = reservation;
+    } catch (error) {
+      const detail = rawToolUseId ? error.message : '宿主未提供 tool_use_id';
+      const msg = `[codex-multimodel-subagent-router] 无法安全保留新建子代理名额（${detail}）。为遵守已配置上限，本次派发已阻止。`;
+      return {route, reason: 'new_child_budget_reservation_failed', newChildBudgetAction: 'deny', output: {hookSpecificOutput: {
+        hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
+      }}};
+    }
+  }
+
   const key = notificationKey(route);
   // Persist a digest rather than the raw host turn identifier. No synthetic
   // turn IDs: legacy PreToolUse events must not each become a new turn.
@@ -263,10 +516,14 @@ export async function handleHook({
   await mkdir(directory, { recursive: true });
   const file = path.join(directory, stateFileName(sessionId));
 
-  // Fast path: most PreToolUse calls see no turn or route change and should
+  // Fast path: repeat delegation calls see no turn or route change and should
   // not contend for the write lock at all.
   const fastState = await readState(file);
-  if (!needsNotice(fastState)) return { output: null, reason: 'unchanged', route };
+  if (!needsNotice(fastState)) return {
+    output: null,
+    reason: newChildBudgetAction ? 'new_child_budget_admitted' : 'unchanged',
+    ...(newChildBudgetAction ? {newChildBudgetAction, budgetReservation} : {}), route,
+  };
 
   const lockPath = `${file}.lock`;
   let acquired;
@@ -278,7 +535,11 @@ export async function handleHook({
     // confirm that this event needs no work; other permission errors survive.
     if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) {
       const settledState = await readState(file).catch(() => null);
-      if (!needsNotice(settledState)) return { output: null, reason: 'unchanged', route };
+      if (!needsNotice(settledState)) return {
+        output: null,
+        reason: newChildBudgetAction ? 'new_child_budget_admitted' : 'unchanged',
+        ...(newChildBudgetAction ? {newChildBudgetAction, budgetReservation} : {}), route,
+      };
     }
     throw error;
   }
@@ -291,7 +552,34 @@ export async function handleHook({
 
     const parts = [];
     if (previous?.lastNotifiedKey !== key) parts.push(buildNotification(route, at));
-    if (needsReminder(previous)) parts.push(buildDelegationReminder());
+    if (needsReminder(previous)) {
+      parts.push(buildDelegationReminder());
+      const poolMod = await loadSlotPoolModule();
+      const hookWorkspace = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : null;
+      const poolSummary = poolMod
+        ? await poolMod.formatPoolSummaryForHook({
+          publishObservations: true,
+          computerUseOff,
+          parentThreadId: recordedThreadId?.trim() || sessionId,
+          workspace: hookWorkspace,
+          projectWorkspaces: settings.projectWorkspaces,
+          stateDir: poolStateDir,
+          now: at,
+          includeSqlite,
+          availableTools: Array.isArray(input?.available_tools) ? input.available_tools : null,
+        }).catch(() => '')
+        : '';
+      if (poolSummary) parts.push(poolSummary);
+      if (event === 'UserPromptSubmit' && hookWorkspace && poolMod) {
+        // Older minimal skill copies may not ship the optional board module.
+        const reminder = await import('./swarm-board.mjs').then(({boardReminder}) => boardReminder({
+          stateDir:poolStateDir, parentThreadId:recordedThreadId.trim(),
+          workspace:hookWorkspace,projectWorkspaces:settings.projectWorkspaces,
+        })).catch(()=>'协作看板读取失败，请先核对任务归属。');
+        if (reminder) parts.push(reminder);
+      }
+      if (computerUseOff) parts.push('电脑操作子代理派发已关闭。不要新建或续派专用电脑操作子代理。');
+    }
     const additionalContext = parts.join('\n');
     const state = {
       version: STATE_VERSION,
@@ -310,6 +598,7 @@ export async function handleHook({
     return {
       output: { hookSpecificOutput: { hookEventName: event, additionalContext } },
       route,
+      ...(newChildBudgetAction ? {reason: 'new_child_budget_admitted', newChildBudgetAction, budgetReservation} : {}),
       state,
     };
   } finally {

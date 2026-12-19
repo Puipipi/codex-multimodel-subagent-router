@@ -32,7 +32,30 @@ equal(empty.schemaVersion, 1, "default settings use schema v1");
 equal(empty.mode, "auto", "default mode preserves automatic routing");
 equal(empty.schedule.peak, "luna", "default peak remains Luna");
 equal(empty.schedule.valley, "deepseek", "default valley remains DeepSeek");
+equal(Object.keys(empty.projectWorkspaces).length, 0, "old settings have no directory aliases");
+const oldProjectDir = path.join(os.tmpdir(), "project-old");
+const newProjectDir = path.join(os.tmpdir(), "project-new");
+equal(validateRouterSettings({...empty, projectWorkspaces: {pointer: [oldProjectDir, newProjectDir]}})
+  .projectWorkspaces.pointer.length, 2, "configured workspace aliases round trip");
+throws(() => validateRouterSettings({...empty, projectWorkspaces: {a: [oldProjectDir], b: [oldProjectDir]}}),
+  /projectWorkspaces/, "a directory can only belong to one project");
+throws(() => validateRouterSettings({...empty, projectWorkspaces: {a: ["relative"]}}),
+  /projectWorkspaces/, "relative paths cannot establish project identity");
+equal(empty.newChildBudget, null, "new child budget defaults to disabled for old settings");
 equal(defaultRouterSettingsPath({ LOCALAPPDATA: "C:/local" }), path.join("C:/local", "sol-luna-deepseek-router", "native-api", "router.json"), "settings stay outside Codex config");
+
+const settingsDir = await mkdtemp(path.join(os.tmpdir(), "project-workspaces-"));
+try {
+  const settingsFile = path.join(settingsDir, "router.json");
+  await saveRouterSettings(settingsFile, empty);
+  const before = await readFile(settingsFile, "utf8");
+  equal(Object.hasOwn(JSON.parse(before), "projectWorkspaces"), false, "normal saves remain readable by previous releases");
+  await writeFile(path.join(settingsDir, "project-workspaces.json"), JSON.stringify({pointer: [oldProjectDir, newProjectDir]}));
+  equal((await loadRouterSettings(settingsFile)).projectWorkspaces.pointer.length, 2, "routing loads a separate project mapping");
+  equal(await readFile(settingsFile, "utf8"), before, "a separate mapping leaves the main settings untouched");
+} finally {
+  await rm(settingsDir, { recursive: true, force: true });
+}
 
 const profile = createApiProfile(apiDefinition, { label: "MiMo", aliases: ["mimo"] });
 equal(profile.profileId.length, 24, "profile id is a short stable SHA-256 prefix");
@@ -56,6 +79,11 @@ const fixed = {
 equal(validateRouterSettings(fixed).fixedExecutor, profile.profileId, "fixed mode accepts one configured API profile");
 throws(() => validateRouterSettings({ ...fixed, fixedExecutor: "missing-profile" }), /unknown executor profile/, "fixed mode rejects unknown profiles");
 throws(() => validateRouterSettings({ ...fixed, mode: "mystery" }), /mode/, "unknown routing modes fail closed");
+equal(validateRouterSettings({ ...empty, newChildBudget: 0 }).newChildBudget, 0, "zero is a valid budget that blocks fresh children");
+equal(validateRouterSettings({ ...empty, newChildBudget: 1000 }).newChildBudget, 1000, "maximum budget is accepted");
+for (const badBudget of [-1, 1001, 1.5, "2"]) {
+  throws(() => validateRouterSettings({ ...empty, newChildBudget: badBudget }), /newChildBudget/, `invalid budget ${badBudget} is rejected`);
+}
 
 const mixed = {
   schemaVersion: 1,

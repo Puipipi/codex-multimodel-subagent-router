@@ -334,7 +334,15 @@ footer p + p { margin-top: 3px; }
     <fieldset class="block" id="computer-use-block">
       <legend>电脑操作模型</legend>
       <label class="field"><span>模型</span><select id="computer-use-executor"></select></label>
-      <p class="hint" id="computer-use-hint">仅电脑操作任务使用；继承普通路由或选择当前目录中的原生模型。目录可选不代表已验证电脑操作能力。</p>
+      <p class="hint" id="computer-use-hint">关闭后不再单独派发电脑操作子代理，正在执行的任务可以收尾。继承普通路由时仍可派发。</p>
+    </fieldset>
+
+    <fieldset class="block">
+      <legend>每个会话的新建预算</legend>
+      <label class="field"><span>累计可新建次数</span>
+        <input id="new-child-budget" type="number" min="0" max="1000" step="1" aria-describedby="new-child-budget-hint">
+      </label>
+      <p class="hint" id="new-child-budget-hint">留空不启用预算。0 禁止新建。已有子代理仍可续派。</p>
     </fieldset>
 
     <div class="actions">
@@ -463,14 +471,19 @@ footer p + p { margin-top: 3px; }
   const EN = {
     "所选电脑操作模型不在当前目录中；派发会明确失败，请重新选择。": "The selected computer-use model is missing from the current catalog. Dispatch will fail explicitly; select another model.",
     "电脑操作模型": "Computer-use model",
-    "继承普通路由": "Inherit general routing",
-    "仅电脑操作任务使用；继承普通路由或选择当前目录中的原生模型。目录可选不代表已验证电脑操作能力。": "For computer-use tasks only: inherit general routing or select a native model from the current catalog. Catalog presence does not certify computer-use capability.",
-    "模型目录为空；可保留继承普通路由，暂时无法选择专用模型。": "The model catalog is empty. Keep general routing; a dedicated model cannot be selected yet.",
+    "每个会话的新建预算": "New subagent budget per chat",
+    "累计可新建次数": "Total new subagents allowed",
+    "留空不启用预算。0 禁止新建。已有子代理仍可续派。": "Leave blank to disable the budget. Zero blocks new subagents. Existing subagents can still receive follow-ups.",
+    "新建预算须为 0 到 1000 的整数，或留空。": "Enter a whole number from 0 to 1000, or leave the budget blank.",
+    "继承普通路由": "Inherit general routing", "关闭": "Off",
+    "关闭后不再单独派发电脑操作子代理，正在执行的任务可以收尾。继承普通路由时仍可派发。": "Off prevents new computer-use assignments and leaves ongoing work intact. Inherit still allows delegation through general routing.",
+    "模型目录为空。可关闭电脑操作子代理派发，或继承普通路由。": "The model catalog is empty. Turn off computer-use delegation or inherit general routing.",
 
     "模型目录不可用或所选模型缺失，无法委派。": "The model catalog is unavailable or the selected model is missing; delegation cannot proceed.",
     "当前聊天模型未知，无法委派。": "The current chat model is unknown; delegation cannot proceed.",
     "这是已保存配置。只检查本地配置，不发送模型请求。": "This is the saved configuration. Only local configuration is checked; no model request is sent.",
     "原生模型不受 API 兼容守卫影响。": "Native models are independent of the API compatibility guard.",
+    "DeepSeek 网关已停用。": "The DeepSeek gateway is disabled.",
 
     "给新任务选择执行器。关闭自动分工并保存后，新任务不再自动委派。": "Choose an executor for new tasks. Turn off automatic delegation and save to stop delegating new tasks.",
     "关闭并保存后停止自动分工，已有设置会保留。": "Turn off and save to stop automatic delegation. Your settings are kept.",
@@ -593,6 +606,12 @@ footer p + p { margin-top: 3px; }
     "由生命周期确认": "Reported by lifecycle",
     "未调用": "Not called",
     "生命周期守卫已停用自动分工；用户设置仍保持启用。现有 child 与后台空闲执行器状态由生命周期单独报告。": "The lifecycle guard disabled delegation; the saved setting remains enabled. Existing children and idle executors are reported separately.",
+    "API 启动器记录无法读取；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。": "The API launcher record could not be read. The existing CLI path was kept. This notice applies to DeepSeek and custom API executors.",
+    "API 启动器记录无效；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。": "The API launcher record is invalid. The existing CLI path was kept. This notice applies to DeepSeek and custom API executors.",
+    "API 启动器所有权无法确认；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。": "API launcher ownership could not be verified. The existing CLI path was kept. This notice applies to DeepSeek and custom API executors.",
+    "API 启动器路径已发生变化；保留用户路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。": "The API launcher path changed. The user’s CLI path was kept. This notice applies to DeepSeek and custom API executors.",
+    "API 启动器无法安全解除；保留 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。": "The API launcher override could not be safely cleared. The existing CLI path was kept. This notice applies to DeepSeek and custom API executors.",
+    "兼容安装所有权无法确认；保留现有 CLI 路径。此提示仅涉及 DeepSeek 和自定义 API 执行器。": "Compatibility installation ownership could not be verified. The existing CLI path was kept. This notice applies to DeepSeek and custom API executors.",
     "配置保留，新的自动子代理派发已关闭；已请求停用本插件拥有的后台计划任务，并在活动任务完成后停止空闲网关。": "Settings preserved; new delegation is off. Owned background tasks are disabled and idle gateways stop after active work finishes.",
     "当前原生执行器": "Current native executor",
     "当前聊天模型未知": "Current chat model unknown",
@@ -659,8 +678,6 @@ footer p + p { margin-top: 3px; }
     "API 执行器已停用": "API executors disabled",
     "API 兼容检查未通过，仅停用依赖补丁的 API/DeepSeek 执行器；原生模型仍可用。用户设置保持启用，请选择原生执行器或修复 API 运行时。": "API compatibility checks failed. Only patch-dependent API/DeepSeek executors are disabled; native models remain available. Routing is still enabled. Select a native executor or repair the API runtime.",
     "原生模型不受 API 兼容守卫影响；目录检查不代表实际调用成功。": "Native models are independent of the API compatibility guard. Catalog checks do not verify a successful model call.",
-    "计划中的 DeepSeek 因 API 兼容检查未通过而停用；原生时段仍可派发。": "Scheduled DeepSeek is disabled by failed API compatibility checks. Native time windows remain available.",
-    "计划中的 API 执行器因兼容检查未通过而停用；原生模型时段仍可派发。逐个展开 API 配置查看其角色和网关状态。": "Scheduled API executors are disabled by failed compatibility checks. Native time windows remain available. Expand each API profile to inspect its role and gateway.",
     "自动分工已关闭，未读取记录。开启并保存后可查看。": "Automatic delegation is off, so records were not read. Turn it on and save to view them.",
     "暂时无法读取错误记录，请稍后重试。": "Unable to read error records. Please try again later.",
     "当前聊天没有近期连接错误记录。": "There are no recent connection error records for this chat."
@@ -1107,7 +1124,9 @@ footer p + p { margin-top: 3px; }
         : needsCatalog
           ? (snapshot.capabilities?.nativeModelsAvailable === true && missingNative.length === 0 ? "配置检查通过" : "目录未知或模型缺失")
           : "原生执行器";
-      byId("gateway-state").textContent = hasDeepseekGateway ? "随 DeepSeek 路由" : "不需要";
+      if (guardDisabled && hasDeepseekGateway) gateway.dataset.state = "off";
+      byId("gateway-state").textContent = hasDeepseekGateway
+        ? (guardDisabled ? "DeepSeek 网关已停用。" : "随 DeepSeek 路由") : "不需要";
       byId("restart-state").textContent = "不需要 API 角色";
       byId("restart-status").dataset.state = "off";
       byId("verify-state").textContent = "未调用";
@@ -1119,9 +1138,9 @@ footer p + p { margin-top: 3px; }
       if (missing) facts.push("模型目录不可用或所选模型缺失，无法委派。");
       if (unknownSame) facts.push("当前聊天模型未知，无法委派。");
       if (missing || unknownSame) facts.push("请重新选择模型或刷新配置。");
-      else facts.push("配置检查通过");
+      else if (!guardDisabled || onlyNative) facts.push("配置检查通过");
+      if (guardDisabled && hasDeepseekGateway) facts.push("DeepSeek 网关已停用。");
       if (guardDisabled && !onlyNative) facts.push("原生模型不受 API 兼容守卫影响。");
-      if (guardDisabled && hasDeepseekGateway) facts.push("计划中的 DeepSeek 因 API 兼容检查未通过而停用；原生时段仍可派发。");
       byId("executor-status-detail").textContent = facts.join(" · ");
       return;
     }
@@ -1135,9 +1154,7 @@ footer p + p { margin-top: 3px; }
     byId("restart-status").dataset.state = "unknown";
     byId("verify-state").textContent = "未验证";
     verify.dataset.state = "off";
-    byId("executor-status-detail").textContent = guardDisabled
-      ? "计划中的 API 执行器因兼容检查未通过而停用；原生模型时段仍可派发。逐个展开 API 配置查看其角色和网关状态。"
-      : "计划中包含 API profile；逐个展开 API 配置查看其角色和网关状态。自动峰谷或原生模型选择不由 API profile 数量判定。";
+    byId("executor-status-detail").textContent = "计划中包含 API profile；逐个展开 API 配置查看其角色和网关状态。自动峰谷或原生模型选择不由 API profile 数量判定。";
   }
 
   async function loadExecutorStatus(profileId) {
@@ -1164,18 +1181,19 @@ footer p + p { margin-top: 3px; }
     state.snapshot = snapshot;
     const settings = snapshot.settings || {};
     byId("router-enabled").checked = settings.enabled !== false;
+    byId("new-child-budget").value = settings.newChildBudget ?? "";
     const options = Array.isArray(snapshot.selectors) ? snapshot.selectors : [];
     for (const input of modeInputs) input.checked = input.value === settings.mode;
     fillSelect(byId("fixed-executor"), options, settings.fixedExecutor || "", "选择执行器");
     const computerModels = (snapshot.nativeModels || []).map(model => ({value: `native:${model.value}`, title: model.title || model.label || model.value, kind: "native"}));
-    fillSelect(byId("computer-use-executor"), [{value: "inherit", title: "继承普通路由"}, ...computerModels], settings.computerUseExecutor || "inherit");
+    fillSelect(byId("computer-use-executor"), [{value: "inherit", title: "继承普通路由"}, {value: "off", title: "关闭"}, ...computerModels], settings.computerUseExecutor || "inherit");
     byId("computer-use-hint").textContent = computerModels.length
-      ? "仅电脑操作任务使用；继承普通路由或选择当前目录中的原生模型。目录可选不代表已验证电脑操作能力。"
-      : "模型目录为空；可保留继承普通路由，暂时无法选择专用模型。";
+      ? "关闭后不再单独派发电脑操作子代理，正在执行的任务可以收尾。继承普通路由时仍可派发。"
+      : "模型目录为空。可关闭电脑操作子代理派发，或继承普通路由。";
     fillSelect(byId("peak-executor"), options, settings.schedule?.peak || "luna");
     fillSelect(byId("valley-executor"), options, settings.schedule?.valley || "deepseek");
     const computerSelection = settings.computerUseExecutor || "inherit";
-    if (computerSelection !== "inherit" && !computerModels.some(model => model.value === computerSelection)) {
+    if (computerSelection !== "inherit" && computerSelection !== "off" && !computerModels.some(model => model.value === computerSelection)) {
       byId("computer-use-executor").selectedOptions[0].disabled = true;
       byId("computer-use-hint").textContent = "所选电脑操作模型不在当前目录中；派发会明确失败，请重新选择。";
     }
@@ -1435,11 +1453,14 @@ footer p + p { margin-top: 3px; }
   function collectSettings() {
     if (!state.snapshot) throw new Error("配置尚未载入。");
     const mode = modeInputs.find(input => input.checked)?.value || "auto";
+    const budgetInput = byId("new-child-budget");
+    if (!budgetInput.validity.valid) throw new Error("新建预算须为 0 到 1000 的整数，或留空。");
     const next = {
       ...state.snapshot.settings,
       profiles: {...(state.snapshot.settings.profiles || {})},
       enabled: byId("router-enabled").checked,
       computerUseExecutor: byId("computer-use-executor").value || "inherit",
+      newChildBudget: budgetInput.value === "" ? null : budgetInput.valueAsNumber,
       mode,
     };
     if (mode === "fixed") {
@@ -1676,6 +1697,7 @@ footer p + p { margin-top: 3px; }
   }));
   byId("fixed-executor").addEventListener("change", markDirty);
   byId("computer-use-executor").addEventListener("change", markDirty);
+  byId("new-child-budget").addEventListener("input", markDirty);
   byId("peak-executor").addEventListener("change", markDirty);
   byId("valley-executor").addEventListener("change", markDirty);
   byId("router-enabled").addEventListener("change", markDirty);

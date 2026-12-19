@@ -66,11 +66,14 @@ async function main(argv) {
     try { await gateway?.close(); } catch { /* shutdown still exits */ }
     process.exit(0);
   };
+  // Experimental P2 guards (`repetitionGuard`, `toolResultAging`) remain off by default here.
   gateway = createNativeApiGateway({
     token: identity.token,
     health: { api_only: true, relay_allowed: false },
     onShutdown: shutdown,
     logger,
+    repetitionGuard: false,
+    toolResultAging: null,
     resolveProfile: async ({ profileId }) => {
       const { settings } = await readRouterSettingsSnapshot(settingsPath);
       return settings.profiles[profileId] || null;

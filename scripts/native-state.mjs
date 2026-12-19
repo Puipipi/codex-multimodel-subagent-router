@@ -1,10 +1,86 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, unlink } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { lstat, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadRouterSettings, packagedLocalAppData } from "./native-api-settings.mjs";
 import {
   canonicalWorkspace, hashThread, resolveStateDir, withFileLock, writeJsonAtomic,
 } from "./plugin-state.mjs";
+
+export const AUTHORITY_FENCE_MAX_IDS = 512;
+
+export function authorityFencePath(stateDir) {
+  return path.join(resolveStateDir(stateDir), "subagent-authority-fence.json");
+}
+
+/**
+ * Durable fail-closed authority fence (adapted from Yeachan-Heo/oh-my-codex).
+ * Any malformed or unreadable fence denies all reopen authority until cleared.
+ */
+export function readAuthorityFence(stateDir) {
+  const file = authorityFencePath(stateDir);
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(parsed?.ids)) return { ok: false, ids: new Set() };
+    const clean = parsed.ids.filter((id) => typeof id === "string" && id.trim().length > 0);
+    if (clean.length !== parsed.ids.length) return { ok: false, ids: new Set() };
+    return { ok: true, ids: new Set(clean.map((id) => id.trim())) };
+  } catch (error) {
+    if (error.code === "ENOENT") return { ok: true, ids: new Set() };
+    return { ok: false, ids: new Set() };
+  }
+}
+
+export async function fenceChildAuthorities(childThreadIds, { stateDir, reason = "identity_untrusted" } = {}) {
+  const ids = [...new Set((Array.isArray(childThreadIds) ? childThreadIds : []).map((v) => String(v || "").trim()).filter(Boolean))];
+  if (!ids.length) return { ok: true, fenced: [] };
+  const file = authorityFencePath(stateDir);
+  const lock = `${file}.lock`;
+  return withFileLock(lock, async () => {
+    const existing = readAuthorityFence(stateDir);
+    if (!existing.ok) return { ok: true, globalDenial: true, fenced: ids };
+    const merged = [...new Set([...existing.ids, ...ids])].sort();
+    if (merged.length > AUTHORITY_FENCE_MAX_IDS) {
+      await writeJsonAtomic(file, { ids: "all", reason: "fence_capacity_exceeded", fenced_at: new Date().toISOString() });
+      return { ok: true, globalDenial: true, fenced: merged };
+    }
+    await writeJsonAtomic(file, { ids: merged, reason: String(reason), fenced_at: new Date().toISOString() });
+    return { ok: true, globalDenial: false, fenced: merged };
+  });
+}
+
+export async function clearAuthorityFence(childThreadIds, { stateDir } = {}) {
+  const file = authorityFencePath(stateDir);
+  if (!existsSync(file)) return { cleared: false };
+  const drop = new Set((Array.isArray(childThreadIds) ? childThreadIds : []).map((v) => String(v || "").trim()).filter(Boolean));
+  if (!drop.size) return { cleared: false };
+  const lock = `${file}.lock`;
+  return withFileLock(lock, async () => {
+    const existing = readAuthorityFence(stateDir);
+    if (!existing.ok) return { cleared: false, globalDenialPreserved: true };
+    const remaining = [...existing.ids].filter((id) => !drop.has(id)).sort();
+    if (remaining.length === existing.ids.size) return { cleared: false };
+    if (!remaining.length) {
+      await unlink(file);
+      return { cleared: true, remaining: [] };
+    }
+    await writeJsonAtomic(file, { ids: remaining, reason: "partial_clear", fenced_at: new Date().toISOString() });
+    return { cleared: true, remaining };
+  });
+}
+
+function assertReopenAuthorityAllowed(stateDir, childRecord, childThreadId, fence = readAuthorityFence(stateDir)) {
+  if (childRecord?.reopen_authority_revoked === true) {
+    throw new Error("This child's reopen authority has been revoked; follow-up is denied");
+  }
+  if (!fence.ok) {
+    throw new Error("Subagent authority fence is unreadable or globally closed; follow-up is denied");
+  }
+  if (fence.ids.has(childThreadId)) {
+    throw new Error("This child is blocked by the subagent authority fence; follow-up is denied");
+  }
+}
 
 async function readJson(file) {
   try { return JSON.parse(await readFile(file, "utf8")); } catch (error) {
@@ -54,6 +130,29 @@ function sameBinding(left, right) {
   return JSON.stringify(normalizeBinding(left)) === JSON.stringify(normalizeBinding(right));
 }
 
+function assertFollowupTargetAuthority(stateDir, owner, target, tasks) {
+  const exact = Object.hasOwn(tasks, target) ? tasks[target] : null;
+  if (exact && exact.owner !== owner) throw new Error("This child thread belongs to another parent chat");
+  const matching = exact ? [exact] : Object.values(tasks).filter(task =>
+    task.owner === owner && task.task_name && (target === task.task_name || target === `/root/${task.task_name}`));
+  const fence = readAuthorityFence(stateDir);
+  assertReopenAuthorityAllowed(stateDir, null, target, fence);
+  for (const task of matching) {
+    assertReopenAuthorityAllowed(stateDir, task, task.child_thread_id, fence);
+  }
+  return matching;
+}
+
+// Only the known Windows Codex package layout can identify a host registry.
+// An explicit isolated root always wins, including in CLI fixture tests.
+export function registryReadLocation(stateDir, env = process.env) {
+  if (stateDir || env.SOL_LUNA_PLUGIN_STATE || !/[\\/]AC[\\/]#!sandbox\.[^\\/]+(?:[\\/]|$)/i.test(env.LOCALAPPDATA ?? '')) {
+    return {stateDir:stateDir || env.SOL_LUNA_PLUGIN_STATE, redirected:false};
+  }
+  const local = packagedLocalAppData(env);
+  return {stateDir:local && path.join(local, "sol-luna-deepseek-router", "plugin"), redirected:true};
+}
+
 export class NativeTasks {
   constructor({ stateDir } = {}) {
     this.stateDir = resolveStateDir(stateDir);
@@ -61,8 +160,10 @@ export class NativeTasks {
     this.lock = path.join(this.stateDir, "native-tasks.lock");
   }
 
-  async _read() {
+  async _read({requireExisting = false} = {}) {
+    if (requireExisting && !(await lstat(this.file)).isFile()) throw new Error("Native task registry is not a regular file");
     const value = await readJson(this.file);
+    if (requireExisting && !value) throw new Error("Native task registry unavailable");
     if (!value) return { version: 1, tasks: {}, dispatches: {} };
     if (!value.tasks || typeof value.tasks !== "object" || Array.isArray(value.tasks)) {
       throw new Error("Native task state is corrupt; refusing to act");
@@ -85,15 +186,31 @@ export class NativeTasks {
     });
   }
 
-  async begin({ parentThreadId, childThreadId, model, workspace = null, taskNonce = null, binding = null }) {
+  async begin({ parentThreadId, childThreadId, model, workspace = null, taskNonce = null, binding = null, slot = null, taskName = null, laneId = null, scope = null, handoffSummary = null }) {
     const parent = parentId(parentThreadId);
     const child = childId(childThreadId);
     const task = taskNonce === null || taskNonce === undefined ? null : nonce(taskNonce);
     const normalizedBinding = normalizeBinding(binding);
+    const normalizedSlot = typeof slot === "string" && ["worker", "explorer", "computer-use"].includes(slot.trim()) ? slot.trim() : null;
+    const normalizedTaskName = typeof taskName === "string" && /^[a-z0-9_]{1,120}$/.test(taskName.trim()) ? taskName.trim() : null;
+    const normalizedLaneId = typeof laneId === "string" && laneId.trim() ? laneId.trim().slice(0, 80) : null;
+    const normalizedScope = typeof scope === "string" && scope.trim() ? scope.trim().slice(0, 120) : null;
+    const normalizedHandoff = typeof handoffSummary === "string" && handoffSummary.trim()
+      ? handoffSummary.replace(/\s+/g, " ").trim().slice(0, 240)
+      : null;
     return this._mutate((data) => {
       const existing = data.tasks[child];
       if (existing && existing.owner !== hashThread(parent)) {
         throw new Error("This child thread belongs to another parent chat");
+      }
+      if (existing?.native_explorer || existing?.native_computer_use) throw new Error("A registered native explorer or desktop child cannot be rebound through a writer or gateway");
+      if (existing) {
+        assertReopenAuthorityAllowed(this.stateDir, existing, child);
+      } else {
+        const fence = readAuthorityFence(this.stateDir);
+        if (fence.ok && fence.ids.has(child)) {
+          throw new Error("This child is blocked by the subagent authority fence; registration is denied");
+        }
       }
       const immutable = existing?.binding ? normalizeBinding(existing.binding) : null;
       if (immutable && normalizedBinding && !sameBinding(immutable, normalizedBinding)) {
@@ -131,19 +248,135 @@ export class NativeTasks {
         throw new Error('a pending gateway dispatch nonce cannot be consumed by a non-gateway child');
       }
       const at = new Date().toISOString();
+      const effectiveSlot = normalizedSlot || existing?.slot || null;
+      const effectiveTaskName = normalizedTaskName || existing?.task_name || null;
+      const effectiveLaneId = normalizedLaneId || existing?.lane_id || null;
+      const effectiveScope = normalizedScope || existing?.scope || null;
+      const effectiveHandoff = normalizedHandoff || existing?.handoff_summary || null;
       data.tasks[child] = {
         child_thread_id: child,
         owner: hashThread(parent),
         task_nonce: existing?.task_nonce || task,
         model: bound ? bound.model : (typeof model === "string" ? model : existing?.model ?? null),
         ...(bound ? { binding: bound } : {}),
+        ...(effectiveSlot ? { slot: effectiveSlot } : {}),
+        ...(effectiveTaskName ? { task_name: effectiveTaskName } : {}),
+        ...(effectiveLaneId ? { lane_id: effectiveLaneId } : {}),
+        ...(effectiveScope ? { scope: effectiveScope } : {}),
+        ...(effectiveHandoff ? { handoff_summary: effectiveHandoff } : {}),
+        ...(existing?.reopen_authority_revoked ? {
+          reopen_authority_revoked: true,
+          ...(existing.reopen_authority_conflict_reason ? { reopen_authority_conflict_reason: existing.reopen_authority_conflict_reason } : {}),
+        } : {}),
+        turn_count: (Number(existing?.turn_count) || 0) + 1,
         workspace,
         status: "running",
         created_at: existing?.created_at ?? at,
         updated_at: at,
+        last_used_at: at,
       };
       if (gatewayReservation) delete data.dispatches[task];
       return { ...data.tasks[child], owner: undefined };
+    });
+  }
+
+  async registerNativeRole({ parentThreadId, childThreadId, workspace, taskName, taskNonce, model, slot = "explorer" }) {
+    const isDesktop = slot === "computer-use";
+    if (!isDesktop && slot !== "explorer") throw new Error("Native role registration supports explorer or computer-use");
+    const recordKey = isDesktop ? "native_computer_use" : "native_explorer";
+    const allowedRoles = isDesktop ? ["worker", "default", "computer-use", "router_computer_use", null] : ["explorer"];
+    if (isDesktop && !taskName?.endsWith("_computer_use") && model !== "gpt-6.1-terra") {
+      throw new Error("Desktop registration requires a project computer_use workstream or a legacy Terra identity");
+    }
+    const parent = parentId(parentThreadId);
+    const child = childId(childThreadId);
+    const task = nonce(taskNonce);
+    if (!/^workstream_[a-z0-9_]{1,48}$/.test(taskName || "")) throw new Error("Native role registration requires a stable workstream task name");
+    if (typeof model !== "string" || !model.trim()) throw new Error("Native role registration requires the exact model");
+    const requestedWorkspace = await canonicalWorkspace(workspace);
+    const owner = hashThread(parent);
+    const agentPath = `/root/${taskName}`;
+    const [{ DatabaseSync }, { currentModelDatabasePath }] = await Promise.all([
+      import("node:sqlite"), import("./native-current-model.mjs"),
+    ]);
+
+    return this._mutate(async (data) => {
+      const existing = data.tasks[child];
+      assertReopenAuthorityAllowed(this.stateDir, existing, child);
+      if (existing && (existing.owner !== owner || !existing[recordKey])) {
+        throw new Error("This child already has an incompatible registration");
+      }
+      if (data.dispatches[task] || Object.values(data.tasks).some(row =>
+        row.child_thread_id !== child && (row.task_nonce === task ||
+          (row.owner === owner && row.task_name === taskName)))) {
+        throw new Error("This task nonce or native workstream is already bound or reserved");
+      }
+      let database;
+      let metadata;
+      try {
+        database = new DatabaseSync(currentModelDatabasePath(), { readOnly: true, timeout: 200 });
+        metadata = database.prepare(`
+          SELECT child.model, child.model_provider, child.cwd, child.source, child.agent_role,
+                 parent.model_provider AS parent_provider
+          FROM thread_spawn_edges edge
+          JOIN threads child ON child.id = edge.child_thread_id
+          JOIN threads parent ON parent.id = edge.parent_thread_id
+          WHERE edge.parent_thread_id = ? AND edge.child_thread_id = ? AND edge.status = 'open'
+            AND child.archived = 0 AND child.agent_path = ?
+        `).get(parent, child, agentPath);
+      } catch {
+        throw new Error("Codex could not verify native child ownership and identity in its local thread metadata");
+      } finally {
+        database?.close();
+      }
+      const provider = metadata?.model_provider;
+      if (!metadata || !allowedRoles.includes(metadata.agent_role) || metadata.model !== model || !provider || provider !== metadata.parent_provider ||
+          /^(?:api-native-|deepseek-native|native[-_]deepseek)/i.test(provider)) {
+        throw new Error("No matching native child with the requested role, model and parent provider");
+      }
+      let spawnSource;
+      try { spawnSource = JSON.parse(metadata.source)?.subagent?.thread_spawn; }
+      catch { throw new Error("Codex child source metadata is invalid"); }
+      if (spawnSource?.parent_thread_id !== parent || (spawnSource?.agent_role ?? null) !== metadata.agent_role ||
+          spawnSource?.agent_path !== agentPath) {
+        throw new Error("Codex child source does not match the requested parent, workstream or workspace");
+      }
+      // Only these non-writer registrations accept trusted project aliases.
+      // Persist the host cwd and preserve the original nonce and lease scope.
+      const hostWorkspace = await canonicalWorkspace(metadata.cwd);
+      if (hostWorkspace !== requestedWorkspace) {
+        const {projectWorkspaces} = await loadRouterSettings();
+        if (!Object.values(projectWorkspaces).some(dirs =>
+          dirs.includes(hostWorkspace) && dirs.includes(requestedWorkspace))) {
+          throw new Error("Codex child workspace is outside the requested project mapping");
+        }
+      }
+      if (existing) {
+        if (existing.task_nonce !== task || existing.task_name !== taskName ||
+            existing.model !== model || existing.workspace !== hostWorkspace ||
+            existing.slot !== slot || existing[recordKey].provider_id !== provider) {
+          throw new Error("Native child identity cannot be rebound");
+        }
+        return { ...existing, owner: undefined };
+      }
+      const at = new Date().toISOString();
+      const registered = {
+        child_thread_id: child,
+        owner,
+        task_nonce: task,
+        task_name: taskName,
+        [recordKey]: { provider_id: provider, agent_path: agentPath, ...(isDesktop ? { agent_role: metadata.agent_role } : {}) },
+        model,
+        slot,
+        turn_count: 1,
+        workspace: hostWorkspace,
+        status: "running",
+        created_at: at,
+        updated_at: at,
+        last_used_at: at,
+      };
+      data.tasks[child] = registered;
+      return { ...registered, owner: undefined };
     });
   }
 
@@ -164,6 +397,7 @@ export class NativeTasks {
         if (!child || child.child_thread_id !== reuseChild || child.owner !== owner || (child.task_nonce && child.task_nonce !== task)) {
           throw new Error('follow-up intent requires the exact existing child, owner, and task nonce');
         }
+        assertReopenAuthorityAllowed(this.stateDir, child, reuseChild);
         if (nonceRecords.some(record => record.child_thread_id !== reuseChild)) {
           throw new Error('task nonce is already bound to a different child');
         }
@@ -203,14 +437,22 @@ export class NativeTasks {
     });
   }
 
-  async finish({ parentThreadId, childThreadId, status = "completed" }) {
+  async finish({ parentThreadId, childThreadId, status = "completed", handoffSummary = null, scope = null }) {
     const parent = parentId(parentThreadId);
     const child = childId(childThreadId);
+    const normalizedHandoff = typeof handoffSummary === "string" && handoffSummary.trim()
+      ? handoffSummary.replace(/\s+/g, " ").trim().slice(0, 240)
+      : null;
+    const normalizedScope = typeof scope === "string" && scope.trim()
+      ? scope.trim().slice(0, 120)
+      : null;
     return this._mutate((data) => {
       const existing = data.tasks[child];
       if (!existing || existing.owner !== hashThread(parent)) throw new Error("This child thread belongs to another parent chat");
       existing.status = status;
       existing.updated_at = new Date().toISOString();
+      if (normalizedHandoff) existing.handoff_summary = normalizedHandoff;
+      if (normalizedScope) existing.scope = normalizedScope;
       if (['idle', 'completed', 'error', 'interrupted', 'context_exhausted', 'closed'].includes(status)) {
         for (const [task, intent] of Object.entries(data.dispatches)) {
           if (intent?.owner === existing.owner && intent.reuse_child_id === child) delete data.dispatches[task];
@@ -220,6 +462,27 @@ export class NativeTasks {
     });
   }
 
+  async revokeReopenAuthority({ parentThreadId, childThreadId, reason = "identity_untrusted" }) {
+    const parent = parentId(parentThreadId);
+    const child = childId(childThreadId);
+    const normalizedReason = String(reason || "identity_untrusted").slice(0, 120);
+    const updated = await this._mutate((data) => {
+      const existing = data.tasks[child];
+      if (!existing || existing.owner !== hashThread(parent)) throw new Error("This child thread belongs to another parent chat");
+      existing.reopen_authority_revoked = true;
+      existing.reopen_authority_conflict_reason = normalizedReason;
+      existing.updated_at = new Date().toISOString();
+      for (const [task, intent] of Object.entries(data.dispatches)) {
+        if (intent?.owner === existing.owner && intent.reuse_child_id === child) {
+          delete data.dispatches[task];
+        }
+      }
+      return { ...existing, owner: undefined };
+    });
+    await fenceChildAuthorities([child], { stateDir: this.stateDir, reason: normalizedReason });
+    return updated;
+  }
+
   async assertOwner(childThreadId, parentThreadId) {
     const data = await this._read();
     const task = data.tasks[childId(childThreadId)];
@@ -227,9 +490,35 @@ export class NativeTasks {
     return { ...task, owner: undefined };
   }
 
-  async owned(parentThreadId) {
+  async checkFollowupTarget(parentThreadId, target) {
     const owner = hashThread(parentId(parentThreadId));
-    const data = await this._read();
+    const { tasks } = await this._read();
+    assertFollowupTargetAuthority(this.stateDir, owner, target, tasks);
+  }
+
+  // Hook callers need both checks for a follow-up event. Read the task
+  // registry once so target authority and current-thread child detection use
+  // the same authoritative snapshot.
+  async checkFollowupTargetAndChild(parentThreadId, target, currentThreadId, {computerUseOff = false} = {}) {
+    const owner = hashThread(parentId(parentThreadId));
+    const child = childId(currentThreadId);
+    const { tasks } = await this._read();
+    const matches = assertFollowupTargetAuthority(this.stateDir, owner, target, tasks);
+    if (computerUseOff) {
+      const {inferSlot} = await import('./native-slot-pool.mjs');
+      if (inferSlot({taskName: target}) === 'computer-use' || matches.some(task => inferSlot({
+        explicitSlot: task.slot, taskName: task.task_name, model: task.binding?.model ?? task.model,
+      }) === 'computer-use')) {
+        throw Object.assign(new Error('Computer-use dispatch disabled'), {code: 'COMPUTER_USE_DISABLED'});
+      }
+    }
+    const current = tasks[child];
+    return Boolean(current && current.child_thread_id === child);
+  }
+
+  async owned(parentThreadId, options) {
+    const owner = hashThread(parentId(parentThreadId));
+    const data = await this._read(options);
     return Object.values(data.tasks)
       .filter((task) => task.owner === owner)
       .map((task) => ({ ...task, owner: undefined }));
@@ -368,9 +657,24 @@ async function main(argv) {
     throw new Error("--task-nonce must be followed by a safe non-empty value, not another flag");
   }
   const parent = trustedParent();
+  const location = registryReadLocation(stateDir);
+  if (location.redirected && !["who", "binding", "pool"].includes(command)) {
+    throw new Error("Use the original Codex host context for this update. Refusing to create a private sandbox registry or lease.");
+  }
   if (command === "reserve") {
-    const lease = await new NativeWriterLease({ stateDir }).reserve({ workspace, parentThreadId: parent, taskNonce: taskNonce || randomUUID() });
-    process.stdout.write(`${JSON.stringify({ parent, writer: lease })}\n`);
+    const resolvedNonce = taskNonce || randomUUID();
+    const lease = await new NativeWriterLease({ stateDir }).reserve({ workspace, parentThreadId: parent, taskNonce: resolvedNonce });
+    let gitAuditRecorded = false;
+    if (argv.includes("--git-audit") && workspace) {
+      const { getGitStatusMap } = await import("./git-audit.mjs");
+      const beforeMap = getGitStatusMap(workspace);
+      if (beforeMap) {
+        const auditPath = path.join(resolveStateDir(stateDir), "git-audits", `${createHash("sha256").update(resolvedNonce).digest("hex")}.json`);
+        await writeJsonAtomic(auditPath, { workspace, task_nonce: resolvedNonce, before_map: beforeMap, created_at: new Date().toISOString() });
+        gitAuditRecorded = true;
+      }
+    }
+    process.stdout.write(`${JSON.stringify({ parent, writer: lease, ...(gitAuditRecorded ? { git_audit_recorded: true } : {}) })}\n`);
     return;
   }
   if (command === "bind") {
@@ -390,9 +694,17 @@ async function main(argv) {
       model: get("model"),
       workspace,
       taskNonce,
+      slot: get("slot"),
+      taskName: get("task-name"),
       binding: hasBinding ? bindingValues : null,
     });
     process.stdout.write(`${JSON.stringify({ task, writer })}\n`);
+    return;
+  }
+  if (command === "record-native") {
+    const task = await new NativeTasks({ stateDir }).registerNativeRole({ parentThreadId: parent, slot: get("slot"),
+      childThreadId: get("child"), workspace, taskNonce, taskName: get("task-name"), model: get("model") });
+    process.stdout.write(`${JSON.stringify({ task })}\n`);
     return;
   }
   if (command === "record") {
@@ -407,6 +719,8 @@ async function main(argv) {
       model,
       workspace,
       taskNonce,
+      slot: get("slot") || "explorer",
+      taskName: get("task-name"),
       binding: executor === "api"
         ? {executor, profileId, role: get("role"), providerId: get("provider-id"), model}
         : {executor, role: "native_deepseek", model},
@@ -416,7 +730,13 @@ async function main(argv) {
   }
   if (command === "complete") {
     const child = get("child");
-    const task = await new NativeTasks({ stateDir }).finish({ parentThreadId: parent, childThreadId: child, status: get("status") || "completed" });
+    const task = await new NativeTasks({ stateDir }).finish({
+      parentThreadId: parent,
+      childThreadId: child,
+      status: get("status") || "completed",
+      handoffSummary: get("handoff-summary"),
+      scope: get("scope"),
+    });
     const {finalizePendingDisable} = await import("./native-execution-lifecycle.mjs");
     const cleanup = await finalizePendingDisable({stateDir});
     process.stdout.write(`${JSON.stringify({ task, ...(cleanup.stopped === false && cleanup.skipped !== true && cleanup.deferred !== true ? {cleanup} : {}) })}\n`);
@@ -424,11 +744,41 @@ async function main(argv) {
   }
   if (command === "finish") {
     const child = get("child");
-    const task = await new NativeTasks({ stateDir }).finish({ parentThreadId: parent, childThreadId: child, status: get("status") || "completed" });
+    const task = await new NativeTasks({ stateDir }).finish({
+      parentThreadId: parent,
+      childThreadId: child,
+      status: get("status") || "completed",
+      handoffSummary: get("handoff-summary"),
+      scope: get("scope"),
+    });
     const released = await new NativeWriterLease({ stateDir }).release({ workspace, parentThreadId: parent, taskNonce });
+    let gitAudit = null;
+    if (workspace && taskNonce) {
+      const auditPath = path.join(resolveStateDir(stateDir), "git-audits", `${createHash("sha256").update(taskNonce).digest("hex")}.json`);
+      const prior = await readJson(auditPath).catch(() => null);
+      if (prior?.before_map) {
+        const { computeGitDelta } = await import("./git-audit.mjs");
+        gitAudit = computeGitDelta(workspace, prior.before_map);
+        await unlink(auditPath).catch(() => {});
+      }
+    }
     const {finalizePendingDisable} = await import("./native-execution-lifecycle.mjs");
     const cleanup = await finalizePendingDisable({stateDir});
-    process.stdout.write(`${JSON.stringify({ task, released, ...(cleanup.stopped === false && cleanup.skipped !== true && cleanup.deferred !== true ? {cleanup} : {}) })}\n`);
+    process.stdout.write(`${JSON.stringify({ task, released, ...(gitAudit ? { git_audit: gitAudit } : {}), ...(cleanup.stopped === false && cleanup.skipped !== true && cleanup.deferred !== true ? {cleanup} : {}) })}\n`);
+    return;
+  }
+  if (command === "pool") {
+    const { inspectSlotPool, resolveSlotAllocation } = await import("./native-slot-pool.mjs");
+    const slot = get("slot");
+    const model = get("model");
+    const executor = get("executor");
+    const profileId = get("profile-id");
+    const {projectWorkspaces} = await loadRouterSettings();
+    const pool = await inspectSlotPool({ parentThreadId: parent, workspace, stateDir, projectWorkspaces });
+    const allocation = slot
+      ? await resolveSlotAllocation({ parentThreadId: parent, workspace, projectWorkspaces, workstream: get("workstream"), slot, model, executor, profileId, stateDir })
+      : null;
+    process.stdout.write(`${JSON.stringify({ pool, ...(allocation ? { allocation } : {}) })}\n`);
     return;
   }
   if (command === "dispatch-cancel") {
@@ -438,18 +788,16 @@ async function main(argv) {
     process.stdout.write(`${JSON.stringify({task, ...(cleanup.stopped === false && cleanup.skipped !== true && cleanup.deferred !== true ? {cleanup} : {})})}\n`);
     return;
   }
-  if (command === "who") {
-    const owned = await new NativeTasks({ stateDir }).owned(parent);
-    process.stdout.write(`${JSON.stringify({ owned })}\n`);
+  if (command === "who" || command === "binding") {
+    if (location.redirected && !location.stateDir) throw new Error("Host registry unavailable");
+    const tasks = new NativeTasks({stateDir:location.stateDir});
+    const result = command === "who"
+      ? {owned:await tasks.owned(parent, {requireExisting:location.redirected})}
+      : {binding:await tasks.binding({parentThreadId:parent, childThreadId:get("child")})};
+    process.stdout.write(JSON.stringify(result) + "\n");
     return;
   }
-  if (command === "binding") {
-    const child = get("child");
-    const binding = await new NativeTasks({ stateDir }).binding({ parentThreadId: parent, childThreadId: child });
-    process.stdout.write(`${JSON.stringify({ binding })}\n`);
-    return;
-  }
-  throw new Error("usage: native-state.mjs <reserve|bind|finish|record|complete|dispatch-cancel|who|binding> --workspace PATH [--task-nonce ID] [--child ID] [--model MODEL] [--executor NAME --profile-id ID --role ROLE --provider-id ID] [--state-dir PATH]");
+  throw new Error("usage: native-state.mjs <reserve|bind|finish|record|record-native|complete|dispatch-cancel|who|binding> --workspace PATH [--slot SLOT] [--task-name NAME] [--task-nonce ID] [--child ID] [--model MODEL] [--executor NAME --profile-id ID --role ROLE --provider-id ID] [--state-dir PATH]");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

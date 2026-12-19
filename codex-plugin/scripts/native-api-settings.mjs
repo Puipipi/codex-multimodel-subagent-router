@@ -3,19 +3,26 @@ import { lstat, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { resolveDeepSeekAuth } from "./native-credentials.mjs";
-import { withFileLock, writeJsonAtomic } from "./plugin-state.mjs";
+import { normalizePathForMatch, withFileLock, writeJsonAtomic } from "./plugin-state.mjs";
 
 const PROFILE_ID = /^[a-f0-9]{24}$/;
 const REASONING_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
 const DEEPSEEK_ACCOUNT_EFFORTS = new Set(["none", "low", "high", "max"]);
 const DEEPSEEK_WIRE_MODELS = new Set(["deepseek-flash", "deepseek-v4-pro"]);
 const PROFILE_FIELDS = new Set(["profileId", "protocol", "baseUrl", "model", "reasoning", "credential", "label", "aliases", "contextWindow"]);
-const ROOT_FIELDS = new Set(["schemaVersion", "enabled", "mode", "fixedExecutor", "computerUseExecutor", "schedule", "profiles"]);
+const ROOT_FIELDS = new Set(["schemaVersion", "enabled", "mode", "fixedExecutor", "computerUseExecutor", "schedule", "profiles", "newChildBudget", "projectWorkspaces"]);
 const SELECTORS = new Set(["luna", "deepseek", "same"]);
 
+export function packagedLocalAppData(env = process.env) {
+  // Codex packaged shells may receive a per-sandbox LocalAppData directory.
+  const codexSandbox = /^(.*[\\/]AppData[\\/]Local)[\\/]Packages[\\/]OpenAI\.Codex_2p2nqsd0c76g0[\\/]AC[\\/]#!sandbox\.\{[0-9a-f-]{36}\}[\\/]?$/i;
+  const local = codexSandbox.exec(env.LOCALAPPDATA ?? '')?.[1];
+  return local && path.isAbsolute(local) ? local : null;
+}
+
 export function defaultRouterSettingsPath(env = process.env) {
-  const local = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  return path.join(local, "sol-luna-deepseek-router", "native-api", "router.json");
+  const settingsLocal = packagedLocalAppData(env) || env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  return path.join(settingsLocal, "sol-luna-deepseek-router", "native-api", "router.json");
 }
 
 export function createDefaultRouterSettings() {
@@ -25,6 +32,8 @@ export function createDefaultRouterSettings() {
     mode: "auto",
     fixedExecutor: null,
     computerUseExecutor: "inherit",
+    newChildBudget: null,
+    projectWorkspaces: {},
     schedule: { peak: "luna", valley: "deepseek" },
     profiles: {},
   };
@@ -144,16 +153,41 @@ function validateSelector(selector, profiles, label) {
   return selector;
 }
 
+function validateProjectWorkspaces(projects = {}) {
+  if (!projects || typeof projects !== "object" || Array.isArray(projects)) {
+    throw new Error("projectWorkspaces must map project IDs to absolute workspace paths");
+  }
+  const assigned = new Set();
+  return Object.fromEntries(Object.entries(projects).map(([id, directories]) => {
+    if (!/^[a-z0-9][a-z0-9_]{0,31}$/.test(id) || !Array.isArray(directories) || directories.length === 0) {
+      throw new Error("projectWorkspaces requires lowercase project IDs and non-empty path arrays");
+    }
+    const paths = directories.map(directory => {
+      const normalized = normalizePathForMatch(directory);
+      if (!normalized || assigned.has(normalized)) {
+        throw new Error("projectWorkspaces paths must be absolute and assigned only once");
+      }
+      assigned.add(normalized);
+      return normalized;
+    });
+    return [id, paths];
+  }));
+}
+
 export function validateRouterSettings(settings) {
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error("router settings must be an object");
   exactKeys(settings, ROOT_FIELDS, "router settings");
   if (settings.schemaVersion !== 1) throw new Error("router settings schemaVersion must be 1");
   if (settings.enabled !== undefined && typeof settings.enabled !== "boolean") throw new Error("router settings enabled must be a boolean");
+  if (settings.newChildBudget !== undefined && settings.newChildBudget !== null
+      && (!Number.isInteger(settings.newChildBudget) || settings.newChildBudget < 0 || settings.newChildBudget > 1000)) {
+    throw new Error("newChildBudget must be null or an integer from 0 to 1000");
+  }
   if (!new Set(["auto", "fixed", "scheduled"]).has(settings.mode)) throw new Error("router settings mode must be auto, fixed, or scheduled");
   const computerUseExecutor = settings.computerUseExecutor === undefined ? "inherit" : settings.computerUseExecutor;
-  if (computerUseExecutor !== "inherit" && (typeof computerUseExecutor !== "string"
+  if (computerUseExecutor !== "inherit" && computerUseExecutor !== "off" && (typeof computerUseExecutor !== "string"
       || !/^native:[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(computerUseExecutor))) {
-    throw new Error("computerUseExecutor must be inherit or native:<exact-slug>");
+    throw new Error("computerUseExecutor must be off, inherit or native:<exact-slug>");
   }
   const profiles = settings.profiles ?? {};
   if (!profiles || typeof profiles !== "object" || Array.isArray(profiles)) throw new Error("router settings profiles must be an object");
@@ -181,7 +215,8 @@ export function validateRouterSettings(settings) {
     if (aliases.has(alias)) throw new Error("ambiguous profile alias");
     aliases.add(alias);
   }
-  return { schemaVersion: 1, enabled: settings.enabled ?? true, mode: settings.mode, fixedExecutor, computerUseExecutor, schedule, profiles };
+  return { schemaVersion: 1, enabled: settings.enabled ?? true, mode: settings.mode, fixedExecutor, computerUseExecutor, schedule, profiles, newChildBudget: settings.newChildBudget ?? null,
+    projectWorkspaces: validateProjectWorkspaces(settings.projectWorkspaces) };
 }
 
 async function requireRegularOrAbsent(file) {
@@ -196,7 +231,11 @@ async function requireRegularOrAbsent(file) {
 }
 
 export async function loadRouterSettings(file = defaultRouterSettingsPath()) {
-  return (await readRouterSettingsSnapshot(file)).settings;
+  const { settings } = await readRouterSettingsSnapshot(file);
+  const projectsFile = path.join(path.dirname(file), "project-workspaces.json");
+  if (!await requireRegularOrAbsent(projectsFile)) return settings;
+  const projectWorkspaces = validateProjectWorkspaces(JSON.parse(await readFile(projectsFile, "utf8")));
+  return { ...settings, projectWorkspaces };
 }
 
 export async function readRouterSettingsSnapshot(file = defaultRouterSettingsPath()) {
@@ -235,6 +274,7 @@ export async function saveRouterSettings(file, settings, { expectedSha256 } = {}
     } else if (expectedSha256 !== undefined && expectedSha256 !== null) {
       throw new Error("router settings were removed since they were read; reload before updating");
     }
+    if (Object.keys(validated.projectWorkspaces).length === 0) delete validated.projectWorkspaces;
     const serialized = `${JSON.stringify(validated, null, 2)}\n`;
     await writeJsonAtomic(file, validated);
     return {

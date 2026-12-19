@@ -6,6 +6,8 @@ import vm from 'node:vm';
 import {spawnSync} from 'node:child_process';
 import {createApiProfile, createDefaultRouterSettings, loadRouterSettings, saveRouterSettings, validateRouterSettings} from '../scripts/native-api-settings.mjs';
 import {decideRoute} from '../scripts/route.mjs';
+import {handleHook} from '../scripts/route-hook.mjs';
+import {NativeTasks} from '../scripts/native-state.mjs';
 import {createRouterSettingsService, ROUTER_SETTINGS_TOOLS} from '../scripts/router-settings-mcp.mjs';
 
 let checks = 0;
@@ -64,7 +66,7 @@ try {
   const service = createRouterSettingsService({settingsPath: servicePath, readNativeModels: async () => models, guardStatus: async () => ({state: 'healthy'}), readCurrentModel: async () => ({model: 'gpt-6.1-sol'})});
   const initial = (await service.callTool('router_settings_read', {})).payload;
   eq(initial.values.computerUseExecutor, 'inherit', 'MCP form reads default');
-  assert.deepEqual(initial.schema.properties.computerUseExecutor.enum, ['inherit', terra]); checks++;
+  assert.deepEqual(initial.schema.properties.computerUseExecutor.enum, ['inherit', 'off', terra]); checks++;
   ok(initial.layout[0].items.some(item => item.property === 'computerUseExecutor'), 'structured form includes computer field');
   ok(ROUTER_SETTINGS_TOOLS.find(tool => tool.name === 'router_settings_update').inputSchema.properties.set.properties.computerUseExecutor.description.includes('computer-use'), 'MCP update schema describes dedicated routing');
   const saved = (await service.callTool('router_settings_update', {set: {computerUseExecutor: terra}})).payload;
@@ -95,16 +97,50 @@ try {
   context.snapshot = {settings: {...defaults, computerUseExecutor: terra}, nativeModels: models};
   vm.runInContext('renderSnapshot(snapshot)', context);
   eq(byId('computer-use-executor').value, terra, 'UI renders saved Terra exactly');
-  assert.deepEqual(Array.from(byId('computer-use-executor').options, item => item.value), ['inherit', terra]); checks++;
+  assert.deepEqual(Array.from(byId('computer-use-executor').options, item => item.value), ['inherit', 'off', terra]); checks++;
   const collectSource = html.slice(html.indexOf('  function collectSettings('), html.indexOf('\n  async function ', html.indexOf('  function collectSettings(')));
+  byId('new-child-budget').validity = {valid:true};
   context.modeInputs = [{checked: true, value: 'auto'}]; vm.runInContext(collectSource, context);
   eq(vm.runInContext('collectSettings().computerUseExecutor', context), terra, 'UI collection preserves dedicated selector');
   context.snapshot = {settings: defaults, nativeModels: []}; vm.runInContext('renderSnapshot(snapshot)', context);
-  eq(byId('computer-use-executor').options.length, 1, 'empty catalog offers only inherit');
+  eq(byId('computer-use-executor').options.length, 2, 'empty catalog offers off and inherit');
   ok(byId('computer-use-hint').textContent.includes('模型目录为空'), 'empty catalog describes configuration availability');
   context.snapshot = {settings: {...defaults, computerUseExecutor: terra}, nativeModels: []}; vm.runInContext('renderSnapshot(snapshot)', context);
   eq(byId('computer-use-executor').selectedOptions[0].disabled, true, 'stale saved model is disabled without silently replacing it');
   ok(byId('computer-use-hint').textContent.includes('派发会明确失败'), 'missing model warns of explicit routing failure');
+  const disabled = {...defaults, mode:'fixed', fixedExecutor:'luna', computerUseExecutor:'off', newChildBudget:1};
+  const off = (await unavailableCatalogService.callTool('router_settings_update', {set:{computerUseExecutor:'off'}})).payload;
+  eq(off.values.computerUseExecutor, 'off', 'saved even with empty catalog');
+  eq((await loadRouterSettings(servicePath)).computerUseExecutor, 'off', 'disk roundtrip');
+  context.snapshot = {settings:disabled, nativeModels:[]};
+  byId('computer-use-executor').selectedOptions = [{}];
+  vm.runInContext('renderSnapshot(snapshot)', context);
+  eq(vm.runInContext('collectSettings().computerUseExecutor', context), 'off', 'UI roundtrip without Terra');
+  ok(!byId('computer-use-executor').selectedOptions[0].disabled, 'off always selectable');
+  for (const args of [{slot:'computer-use'}, {taskKind:'computer-use',executor:terra}]) {
+    const result = await decideRoute({...base, routerSettings:disabled, ...args, readNativeModels:()=>assert.fail('catalog read')});
+    eq(result.source, 'computer_use_disabled', 'CU off before model resolution');
+    ok(!result.native_spawn && !result.slot_allocation, 'no CU dispatch');
+  }
+  eq((await decideRoute({...base,routerSettings:disabled,taskText:'desktop GUI automation'})).delegation.mode, 'none', 'no CU advice');
+  eq((await decideRoute({...base,routerSettings:disabled,slot:'worker'})).executor, 'luna', 'worker still routed');
+  const poolStateDir = path.join(root,'pool');
+  const pool = new NativeTasks({stateDir:poolStateDir});
+  for (const [child,slot] of [['cu','computer-use'],['dev','worker'],['old',null]]) {
+    await pool.begin({parentThreadId:'parent',childThreadId:child,workspace:root,taskName:'workstream_'+child,
+      slot,model:child === 'dev' ? 'gpt-6-luna' : 'gpt-6.1-terra'});
+  }
+  const hook = (tool_name,tool_input) => handleHook({input:{session_id:'parent',cwd:root,hook_event_name:'PreToolUse',tool_name,tool_input},
+    routerSettings:disabled,hookStateDir:path.join(root,'hook'),poolStateDir,includeSqlite:false});
+  for (const args of [{task_name:'workstream_demo_computer_use'}, {model:'gpt-6.1-terra'}, {agent_type:'computer-use'}]) {
+    eq((await hook('Agent',args)).reason,'computer_use_disabled','block CU before budget');
+  }
+  for (const target of ['cu','/root/workstream_cu','workstream_cu','old','/root/workstream_demo_computer_use']) {
+    eq((await hook('collaborationfollowup_task',{target})).reason,'computer_use_disabled','block CU followup by '+target);
+  }
+  ok((await hook('followup_task',{target:'dev'})).output?.hookSpecificOutput?.permissionDecision !== 'deny','worker unaffected');
+  eq((await hook('send_message',{target:'cu'})).reason,'unrelated_tool','ongoing turn can finish');
+  eq((await pool.owned('parent')).find(task=>task.child_thread_id==='cu').status,'running','no interruption');
 } finally {
   for (const [key, value] of Object.entries(prior)) {if (value === undefined) delete process.env[key]; else process.env[key] = value;}
   await rm(root, {recursive: true, force: true});

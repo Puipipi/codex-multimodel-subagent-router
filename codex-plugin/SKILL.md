@@ -7,13 +7,27 @@ metadata:
 
 # Codex 主控 · 多模型峰谷子代理
 
-主智能体保持当前会话、模型和 provider，负责拆任务、判断方案及审阅 diff 与证据。普通无文件问答直接处理。项目搜索、修改、调试和验证按当前配置路由；用户最新指令优先，子代理不得递归委派。
+主智能体保持当前会话、模型和 provider，负责拆任务、判断方案及审阅 diff 与证据。问答、简单搜索、小修改和短验证由主智能体直接完成。确需独立审阅、实质并行或专用电脑操作时才使用子代理。用户最新指令优先，子代理不得递归委派。
 
 先运行安装目录中的 `node scripts/route.mjs --json`，按返回的有效执行器和状态决定是否派发。一次性选择优先于会话选择，会话选择优先于配置日历；fixed/scheduled、`luna`、`same`、`native:<slug>` 与不可变 API profile 均保留原有解析。默认日历为 2026 年 Asia/Shanghai 工作日峰谷规则，日历与价格规则不是实时价格查询。
 
-涉及 Windows/浏览器实际交互的委派，先运行 `node scripts/route.mjs --task-kind computer-use --json`，按返回的精确 `native_spawn` 派发普通原生 child；该 child 仍遵守 computer-use skill 和用户权限。专用 `computerUseExecutor` 默认为 `inherit`；只影响电脑任务，目录可选不代表电脑操作能力已验收。
+路由查询和 native-state 登记使用这份 Skill 目录下的脚本。Windows 上的固定入口为
+node (Join-Path $env:USERPROFILE '.codex/skills/codex-multimodel-subagent-router/scripts/route.mjs') --json
+已有会话按此入口重新查询。聊天记录里的 plugins/cache 版本目录会保留旧行为，升级后不要继续使用。
+
+派发时把职能角色与执行器分开：只读搜索、代码地图和审阅用 Codex `explorer`；修改、构建和测试用 `worker`；通用任务可用 `default`。桌面/浏览器任务先用 `--task-kind computer-use`，并使用 computer-use skill。`--slot` 只标记路由器的复用槽位；它不会创建 Codex role，也不选择模型。`native_spawn` 返回 `agent_type` 时原样保留，它可能是 API/DeepSeek 执行器角色；其他原生任务才按需要选择 Codex 的 `default`、`worker` 或 `explorer`。模型和 provider 按路由结果单独传递，不用 role 名替代。
+
+涉及 Windows/浏览器实际交互的委派，先运行 `node scripts/route.mjs --task-kind computer-use --json`，按返回的精确 `native_spawn` 派发普通原生 child；该 child 仍遵守 computer-use skill 和用户权限。`computerUseExecutor` 默认 `inherit`，沿用常规路由。选 `off` 后，专用电脑操作子代理不再新建或续派，不能通过一次性覆盖或改名绕过。已在执行的任务可收尾。遵守现有桌面权限，目录可选不代表已验收。
+
+多方协作按 [共享看板流程](docs/router-settings-mcp.md) 使用 `router_swarm_board`。主会话先读当前项目，按登记工作线给原执行者分配简报、范围、禁区、依赖和完成条件。验收交给独立的原 `explorer` 或主会话，核对改动和测试证据，返工退回原负责人。看板任务名与版本不改变 `task_name`。协调、监看、摘要由主会话和看板承担，不另开代理。小任务直接处理，空闲不轮询。
+
+准备派发且不确定已有子代理时，先运行 `node scripts/route.mjs --roster --workspace <absolute-path> --json`。同一会话优先续派给同项目、同职责、同执行器和同模型的已有代理，跨目标也可以沿用原工作线。用 `--slot` 和 `--workstream` 解析本轮派发。首派说明责任范围与验收证据，同类小改合并，高风险改动的独立验收发现交回原负责人。每会话的新建预算在设置面板单独配置。预算用完后，符合原有权限检查的续派仍可进行。
 
 ## 五个不变量
+
+Windows 沙箱可以只读核对宿主已有登记，登记和写租约更新仍由原宿主完成。区分登记次数和宿主完成轮数。若 `host_inventory_unavailable` 或 `host_turn_unconfirmed`，在原宿主核对目标和最新轮次。`notLoaded` 本身不表示关闭。仅在最新轮次已结束、归属、权限、模型和租约均匹配时，向原目标续派一次实际任务。失败保留原始报错，不自动重试或新建。
+
+对需复用的原生 `explorer` 和 `computer-use`，创建后用 `native-state.mjs record-native --slot <explorer|computer-use>` 登记宿主确认的 child ID 和工作线，不占写租约。宿主确认完成后调用 `complete`，下一轮用 `followup_task` 继续原子代理。具体参数见执行契约。
 
 1. **模型选择**：原生 Luna 从当前 catalog 解析；`same` 使用当前会话精确模型；`native:<slug>` 必须存在。API 使用不可变 profile ID。不可用就报告，不猜模型、不静默切换 backend、账号或 provider。
 2. **可信归属**：native 归属来自 `CODEX_THREAD_ID` / `CODEX_SESSION_ID`，MCP 只信 `_meta.threadId`；不伪造 parent，不跨会话重绑。每个 child 保持原 nonce、模型、role、provider 和 profile，后续修改复用该 child。
@@ -28,6 +42,6 @@ metadata:
 - 排查旧补丁、授权或验收问题：读 [历史索引](references/history/README.md)，按需打开原位 dated docs，不将旧 0.164 补丁当作当前 CLI 能力。
 - 安装身份切换与回滚：读 [迁移说明](docs/identity-migration.md)；canonical 复制排除 `codex-plugin/`，旧目录保留 scripts 以兼容在途引用。
 
-每条原生 spawn/followup 消息附一次 [execution.md](references/execution.md) 的简短交接提示。
+路由开启时，可信且已启用的 `SubagentStart` hook 在子代理启动时注入 [简短交接提示](references/execution.md)。仅当确认目标会话加载范围内的启动 hook 可信且已启用，并且子代理绑定的工作目录存在且可用时，首次派发才省略提示。工具调用指定其他工作目录不改变会话工作目录。任一条件无法确认时，首次派发附一次提示。同一主会话中，按项目与职责续派给原子代理，包括已完成但可继续的子代理。首次派发使用稳定的 task_name（例如 workstream_cua_computer_use、workstream_ict_worker），开发版本、分支、目录和具体子任务只写在任务消息里。通过 node scripts/route.mjs --slot <worker|explorer|computer-use> --workspace <cwd> --workstream workstream_<project>_<role> --json 核对结果，并使用路由返回的原目标与登记名。项目换目录时，通过受信任的 router.json 同目录下的 project-workspaces.json 登记新旧绝对目录；续派时保留原登记工作区和写租约。续问前向原生宿主核实目标仍可续用，并核对有效执行器、工作目录、权限、写租约和归属；只发送任务变更。Codex v2 `followup_task` 只接受目标和消息，不提供模型切换参数。当前路由模型与已有同工作线绑定不同时，不得自动新建替代子代理，也不得把新模型任务发给旧绑定；报告两种明确选择，让主会话决定是否按原绑定继续，或将工作作为独立工作线处理。收到该子代理成功压缩的权威通知后，在下一次原本就需要的跟进中附一次提示。
 
 子代理按需通过原生消息向父智能体更新进展并交接，只有父智能体与用户沟通。确认交付最终结果或终止阻塞后，final 必须为零字符。原生交接未送达时，用简短 final 交接。主智能体审阅实际结果，不把 mock、包哈希或 agent 报告当作 GUI/外部调用验收。

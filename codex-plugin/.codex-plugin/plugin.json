@@ -1,6 +1,6 @@
 {
   "name": "codex-multimodel-subagent-router",
-  "version": "0.13.1",
+  "version": "0.13.16",
   "description": "Codex-led native and API subagent routing with immutable ownership, workspace leases, explicit compatibility gates, and no silent backend substitution.",
   "author": {
     "name": "Puipipi",
@@ -25,7 +25,7 @@
   "interface": {
     "displayName": "Codex 主控 · 多模型峰谷子代理",
     "shortDescription": "Codex 主控按峰谷选择原生模型与 API 子代理，保留可信归属和租约",
-    "longDescription": "Source contracts support fixed and peak/valley selection of Luna, same, exact native models, isolated native_deepseek with its own provider and catalog, and API profiles. API profiles are immutable; credentials use a DeepSeek account or manual env/file references. API panel save is separate from explicit Apply. First-version API children disable built-in web search. Native routing is independent of the API compatibility guard. Official 0.167 isolated installation, identity cutover/rollback and MCP enumeration/static resources were verified for this candidate; hooks remained untrusted. Daily-host cutover, live GUI and DeepSeek/API external calls remain separate unverified acceptance steps at the dated baseline. Installation identity changes preserve legacy storage and protocol identity.",
+    "longDescription": "Select native or API executors in fixed or scheduled mode. Reuse native subagents by parent chat, project and responsibility. Project aliases preserve the original registration and workspace lease. The isolated native_deepseek executor has its own provider and catalog. API profiles are immutable, use DeepSeek account or manual env/file credentials, and require explicit Apply. API child web search is disabled.",
     "developerName": "Puipipi",
     "category": "Developer Tools",
     "capabilities": [

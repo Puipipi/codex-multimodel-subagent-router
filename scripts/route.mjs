@@ -6,8 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { effectiveRouterEnabled, loadRouterSettings, validateRouterSettings } from './native-api-settings.mjs';
 import { readNativeModelOptions } from './native-model-catalog.mjs';
-import { resolveCurrentMainModel } from './native-current-model.mjs';
+import { resolveCurrentMainModel, trustedCurrentThreadId } from './native-current-model.mjs';
 import { readUpgradeGuardStatus } from './native-upgrade-status.mjs';
+
+const VALID_SLOTS = new Set(['worker', 'explorer', 'computer-use']);
 
 const DEEPSEEK_NATIVE_SLUG = 'deepseek/deepseek-flash';
 
@@ -146,9 +148,9 @@ async function writeOverride(sessionId, executor, stateDir) {
 }
 
 export async function decideRoute({
-  at = new Date(), taskKind = 'generic', executor, setSessionExecutor, mainModel, trustedMainModel = mainModel,
+  at = new Date(), taskKind = 'generic', taskText, cacheState = null, slot, workspace, workstream, executor, setSessionExecutor, mainModel, trustedMainModel = mainModel,
   explicitMainModel, currentModelThreadId, guardStatus,
-  resetSession = false, sessionId, stateDir, routerSettings, settingsPath,
+  resetSession = false, sessionId, stateDir, poolStateDir, includeSqlite = true, routerSettings, settingsPath,
   readNativeModels = readNativeModelOptions, currentModelResolver = resolveCurrentMainModel,
   readGuardStatus = readUpgradeGuardStatus,
 } = {}) {
@@ -172,6 +174,12 @@ export async function decideRoute({
     };
   }
   if (!['generic', 'computer-use'].includes(taskKind)) throw new Error('--task-kind must be generic or computer-use');
+  if (slot !== undefined && !VALID_SLOTS.has(slot)) throw new Error('--slot must be worker, explorer, or computer-use');
+  if (settings.computerUseExecutor === 'off' && (taskKind === 'computer-use' || slot === 'computer-use')) {
+    return {phase: 'disabled', source: 'computer_use_disabled', executor: 'off', profileId: null,
+      evaluatedAt: instant.toISOString(), timezone: CHINA_TIMEZONE,
+      reason: 'Separate computer-use dispatch is disabled. Do not spawn or resume a computer-use child.'};
+  }
   if (executor !== undefined) {
     try { resolveSelector(executor, settings); }
     catch { throw new Error('--executor must be luna, deepseek, or a configured API profile/alias'); }
@@ -261,25 +269,56 @@ export async function decideRoute({
       ...(resolved.executor === 'same' ? {model: currentModel.model} : {}),
       ...(resolved.executor === 'native' ? {model: resolved.model} : {}),
     };
+  let slotAllocation;
+  if (slot !== undefined) {
+    const { resolveSlotAllocation } = await import('./native-slot-pool.mjs');
+    const parentThreadId = currentModelThreadId || trustedCurrentThreadId();
+    slotAllocation = await resolveSlotAllocation({
+      parentThreadId,
+      workspace: workspace || null,
+      projectWorkspaces: settings.projectWorkspaces,
+      workstream,
+      slot,
+      executor: resolved.executor,
+      model: nativeSpawn.model || nativeSpawn.resolved_model || null,
+      profileId: resolved.profileId,
+      stateDir: poolStateDir,
+      now: instant,
+      includeSqlite,
+    });
+  }
+  // Experimental advisory-only delegation hint (only emitted when --task-text is explicitly supplied).
+  let delegation;
+  if (typeof taskText === 'string' && taskText.trim()) {
+    const { classifyTaskDelegation } = await import('./delegation-policy.mjs');
+    delegation = classifyTaskDelegation({ taskText, taskKind, cacheState });
+    if (settings.computerUseExecutor === 'off' && delegation.slot === 'computer-use') {
+      delegation = {...delegation, mode: 'none', slot: null, reason: 'Separate computer-use dispatch is disabled.'};
+    }
+  }
   return {
     ...result,
     native_spawn: nativeSpawn,
+    ...(slotAllocation ? { slot_allocation: slotAllocation } : {}),
+    ...(delegation ? { delegation } : {}),
   };
 }
 
 function usage() {
-  return `Usage: node scripts/route.mjs [options]\n\nOptions:\n  --task-kind KIND                generic (default) or computer-use\n  --at ISO_DATE                    Evaluate a test or supplied instant\n  --executor SELECTOR             One-task override: luna, deepseek, same, native:<slug>, profile ID, or alias\n  --main-model MODEL               Explicit fallback; live chat metadata takes precedence\n  --session ID                     Chat-specific state key (not a prompt or secret)\n  --set-session-executor SELECTOR  luna, deepseek, same, native:<slug>, profile ID/alias, or auto\n  --settings PATH                  Router settings JSON (default: plugin LocalAppData path)\n  --reset-session                  Clear this chat's sticky override\n  --state-dir PATH                 State root (tests only; default is per-user LocalAppData)\n  --json                           Print one JSON result\n`;
+  return `Usage: node scripts/route.mjs [options]\n\nOptions:\n  --task-kind KIND                generic (default) or computer-use\n  --task-text TEXT                Optional task description for narrow/specialist delegation hints\n  --slot SLOT                     Optional persistent pool slot: worker, explorer, or computer-use\n  --workspace PATH                Absolute workspace path for slot pool matching\n  --roster                        List workstreams for the current parent and absolute --workspace\n  --workstream ID                 Stable workstream_<id>, also used as the child task name\n  --at ISO_DATE                    Evaluate a test or supplied instant\n  --executor SELECTOR             One-task override: luna, deepseek, same, native:<slug>, profile ID, or alias\n  --main-model MODEL               Explicit fallback; live chat metadata takes precedence\n  --session ID                     Chat-specific state key (not a prompt or secret)\n  --set-session-executor SELECTOR  luna, deepseek, same, native:<slug>, profile ID/alias, or auto\n  --settings PATH                  Router settings JSON (default: plugin LocalAppData path)\n  --reset-session                  Clear this chat's sticky override\n  --state-dir PATH                 State root (tests only; default is per-user LocalAppData)\n  --json                           Print one JSON result\n`;
 }
 
 async function main(argv) {
   const options = {};
   let json = false;
+  let roster = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--json') { json = true; continue; }
+    if (arg === '--roster') { roster = true; continue; }
     if (arg === '--help' || arg === '-h') { process.stdout.write(usage()); return; }
     const fields = {
-      '--at': 'at', '--task-kind': 'taskKind', '--executor': 'executor', '--main-model': 'explicitMainModel',
+      '--at': 'at', '--task-kind': 'taskKind', '--task-text': 'taskText', '--slot': 'slot', '--workspace': 'workspace', '--workstream': 'workstream', '--executor': 'executor', '--main-model': 'explicitMainModel',
       '--session': 'sessionId', '--set-session-executor': 'setSessionExecutor',
       '--state-dir': 'stateDir', '--settings': 'settingsPath',
     };
@@ -287,6 +326,22 @@ async function main(argv) {
     const value = argv[i + 1];
     if (!fields[arg] || value === undefined || value.startsWith('--') || !value.trim()) throw new Error(`Unknown option or missing value: ${arg}`);
     options[fields[arg]] = argv[++i];
+  }
+  if (roster) {
+    if (Object.keys(options).some(key => key !== 'workspace')) {
+      throw new Error('--roster accepts only --workspace and --json; the parent comes from the host environment');
+    }
+    const { inspectWorkstreamRoster } = await import('./native-slot-pool.mjs');
+    const parentThreadId = trustedCurrentThreadId();
+    const { projectWorkspaces, computerUseExecutor } = await loadRouterSettings(options.settingsPath);
+    const result = await inspectWorkstreamRoster({ parentThreadId, workspace: options.workspace, projectWorkspaces });
+    if (computerUseExecutor === 'off') {
+      for (const entry of result.entries) {
+        if (entry.slot === 'computer-use') entry.dispatch_disabled = true;
+      }
+    }
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
   }
   const result = await decideRoute(options);
   process.stdout.write(json ? `${JSON.stringify(result)}\n` : `${result.executor}: ${result.phase} (${result.reason})\n`);

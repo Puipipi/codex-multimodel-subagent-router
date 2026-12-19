@@ -134,6 +134,20 @@ node .\tests\plugin-router-settings.test.mjs
 
 宿主实际是否把入口显示为永久侧栏或线程侧面板，仍需要在目标桌面版本中人工验收；静态测试和模拟宿主不能证明该显示行为。
 
+## 电脑操作模型
+
+选择「关闭」会保存 `computerUseExecutor: "off"`，即使没有可用模型也能保存。关闭会停止专用电脑操作派发，包括按任务类型、槽位、可识别的原生新建与已登记的续派。保持当前任务收尾和普通路由，不改变系统权限或桌面控制权。选择「继承普通路由」仍会派发给常规路由支持的原生模型。选具体模型前需确认它支持电脑操作。
+
+## 共享看板
+
+借鉴 [Antigravity Swarm](https://antigravity.google/docs/swarm/) 的公开任务简报和独立验收流程。只有跨职责协作才需要看板。小任务留给主会话。协调、监看与摘要复用现有会话和本地数据，避免额外模型和常驻进程。看板是 MCP 工具，不会自动派发、唤醒、授予写权限或改变模型。
+
+1. 主会话通过 `router_swarm_board` 的 `read` 查询已登记成员、待办、阻塞和下一位负责人。每次调用都传项目绝对目录 `workspace`。身份取自宿主 `_meta.threadId`，目录按项目映射归并。子代理只能读所属项目，未登记的调用者无法访问其他会话。读单项需传 `id`，历史保留最近 24 条。只写英文简报和证据摘要，不写密钥、账号、原始日志或私人资料。
+2. 主会话 `assign` 填写任务 `id`、简报 `brief`、边界与排除项 `scope`、验收条件 `acceptance`、原登记名 `assignee`、独立验收人 `verifier`。优先用现有 explorer 验收，也可明确由 parent 验收。可附 `writes` 相对路径、`depends_on` 前置任务。执行前仍要核对授权、模型、实际空闲状态、写租约和 provider 门禁。首次登记前用正常工作简报，登记后再绑定看板。不要为了看板新开代理。
+3. 主会话用英文告知原执行者任务编号。更新均带 `id` 和当前 `revision`。执行者 `start` 后才可 `submit`。阻塞用 `block`，解除后原人重新 `start`。各方可 `note` 留言并用 @登记名 标注接收者。留言不会自动发送通知。除开始外，每次更新都要在 `note` 提供简明证据或理由。过期回执先重读。
+4. 验收人查实际 diff、测试和边界后选择 `verify` 或 `request_changes`。后者保留原执行者和范围，修订后重新提交验收。只有主会话能 `cancel`。看板完成、阻塞和撤销均不代表原生线程已结束。
+5. 主会话读看板时仅在项目成员都有可核实的完成记录且仍有待办时，提示 `quiet_with_pending_work`。状态不明时先复核原生宿主，不根据超时判空闲。新用户轮次只提示待办数量，不把留言注入钩子。空闲时不轮询。
+
 ## 界面语言
 
 面板优先使用 MCP Apps `ui/initialize` 返回的 `hostContext.locale`，并监听 `ui/notifications/host-context-changed`。`zh` 语言使用简体中文，其他语言使用英文；宿主未提供 locale 时使用浏览器语言。切换只更新界面文本，不重新读取或保存设置，不重建编辑器，不修改输入值或原生执行器选择。用户命名与无法识别的上游诊断保留原文。
@@ -153,3 +167,71 @@ node .\tests\plugin-router-settings.test.mjs
 原生状态显示“模型目录已确认（未调用）”，只证明选定 slug 存在于本地目录。原“连接诊断”改为“本地连接日志诊断”，只读取当前聊天的近期有界错误分类，并非实时模型连接测试。用户开关关闭返回 `reason: routing_disabled`，本地日志缺失或不可读返回 `reason: local_logs_unavailable`；两者均不代表模型认证或连接失败。API 守卫不会阻止用户主动读取日志。
 
 `tests/plugin-native-guard.test.mjs` 覆盖真实路由、hook、native-agent CLI、用户关闭开关、API 阻断、混合峰谷及实际 UI 状态/诊断处理函数；不发起模型请求。
+
+## 每个会话的新建预算
+
+在路由设置面板填入 `0` 到 `1000` 的整数。留空时不启用累计预算。
+`0` 阻止新建，已存在的子代理仍可按原有权限续派。预算独立于宿主并发上限。
+启用后，预算按父会话累计记录由路由钩子放行的新建请求。可复用而被拦截的请求不计入。
+续派和任务完成不消耗也不归还预算。宿主收到放行请求后出现失败时，该次放行仍计入。
+更改预算或暂时关闭再开启不会清除已登记的放行记录。
+
+## 可选的 Windows 本机 HTTP 模式
+
+默认安装使用 stdio，由 Codex 启动设置服务。已单独配置 HTTP 的本机安装可让多个聊天共享一个设置服务。运行已安装插件的 `node scripts/router-settings-http.mjs` 时，服务读取该插件根目录的 `.mcp.json`。唯一的服务器条目须为本插件，传输类型为 `http`，地址为 `http://127.0.0.1:<端口>/mcp`，并通过 `http_headers.Authorization` 配置 Bearer 及 64 位小写十六进制随机值。安装程序应仅向当前用户开放存有令牌的配置文件。
+
+首次连接前须启动一次服务。计算机重启后需要重新启动服务，除非已单独配置登录启动。插件钩子不启动服务。端口占用时，新进程退出并保留原进程。服务按请求读取宿主提供的聊天 ID。设置读取、保存及显式 Apply 继续使用与 stdio 相同的处理逻辑。
+
+启用 HTTP 配置前，可用同一安装目录的 `node scripts/router-settings-http.mjs --check` 检查服务。检查通过 loopback 发起经认证的 MCP 握手，核对服务版本和设置能力，不启动任何服务。Windows 隔离宿主验证过，外部服务以原端口和令牌重启后，已有聊天可再次打开设置面板。若缺少独立的服务启动和恢复机制，使用默认 stdio。保留本地命令钩子来检查派发和续派，避免 HTTP 服务故障使这些检查失效。
+
+### 可选的 Windows Task Scheduler 控制器
+
+`scripts/router-settings-http-task.ps1` 是显式调用的本机控制器。它只管理同一用户、同一规范化插件目录对应的计划任务；任务名称和所有权标记由当前 Windows SID 与完整包路径生成。每次操作先读取脚本相邻的 `.codex-plugin/plugin.json` 和 `.mcp.json`，并要求唯一 MCP 服务项是本插件、HTTP 地址为 loopback、认证值符合格式。校验期间不会输出或记录 `Authorization`。因此应在已独立配置为 HTTP 的候选包副本中调用；控制器不切换配置，也不触碰日常清单。
+
+```powershell
+# 在目标 HTTP 包目录下运行；安装不立即调用 Start，但恢复触发器可能在一分钟内启动服务。
+powershell.exe -NoProfile -File .\scripts\router-settings-http-task.ps1 Install
+powershell.exe -NoProfile -File .\scripts\router-settings-http-task.ps1 Start
+powershell.exe -NoProfile -File .\scripts\router-settings-http-task.ps1 Status
+powershell.exe -NoProfile -File .\scripts\router-settings-http-task.ps1 Remove
+
+# 仅在明确选择登录自动启动时使用：
+powershell.exe -NoProfile -File .\scripts\router-settings-http-task.ps1 Install -AtLogOn
+
+# 从任意工作目录操作一个隔离的 HTTP 包副本：
+powershell.exe -NoProfile -File C:\path\to\package\scripts\router-settings-http-task.ps1 Status -PackageRoot C:\path\to\package
+```
+
+任务以当前用户 SID、交互式登录和最低权限运行，只有一个直接 `node.exe scripts/router-settings-http.mjs` 动作；实例策略为 `IgnoreNew`，没有执行时限。任务带一个从安装后一分钟开始、每分钟重复且不设结束时间的恢复触发器；Windows 在实际宿主测试中确认，服务异常退出后该触发器能重新启动服务，重复启动不会多出 Node 进程。安装后服务可能在一分钟内自动起来，即使未指定登录触发器；在已登录的当前用户会话内运行。Task Scheduler 的 `RestartCount` / `RestartInterval` 元数据也设为每分钟、三次，但 Windows 的按需启动实测未依赖该设置恢复。`Install` 对相同任务幂等；如果同名任务的规格不同，必须先显式 `Remove`，不会自动停止或替换。外来或身份不符的同名任务不会被覆盖。`Start` 要求任务规范匹配，并在接受 readiness 前确认 loopback 端口进程是该包的 Node 服务，再运行带认证的 `--check`。`Remove` 先验证身份、禁用任务、停止并注销它，不删除包文件；即使清单已切回 stdio，仍可从包目录移除该包自己的任务。移除任务后再删除或移动包目录。端口若被非任务服务占用则启动验收失败。`Status` 不回显配置内容或令牌。登录触发器只有在 `Install -AtLogOn` 显式指定时才额外创建。不要将本控制器用于 stdio 清单的 Install/Start。
+
+升级到另一个规范化安装目录时，任务身份也会变化。若新版配置复用同一端口，先从旧版本包调用 `Remove`，再在新包安装；旧任务不会被新目录的控制器移除。
+
+在临时包副本上进行 Task Scheduler 验收的命令顺序：
+
+```powershell
+$taskScript = Join-Path $fixtureRoot 'scripts\router-settings-http-task.ps1'
+& $taskScript Install -PackageRoot $fixtureRoot
+& $taskScript Status -PackageRoot $fixtureRoot
+& $taskScript Start -PackageRoot $fixtureRoot
+& $taskScript Status -PackageRoot $fixtureRoot
+& $taskScript Remove -PackageRoot $fixtureRoot
+```
+
+要验证登录触发策略，在独立 fixture 中改用 `Install -AtLogOn` 并检查 `Status`。实际计划任务注册、启动、崩溃恢复和注销必须在隔离 fixture 中实测；脚本/命令示例本身不构成宿主验收结果。
+
+
+### Stable project directories
+
+The optional project-workspaces.json next to router.json maps stable project
+IDs to absolute directories. For example,
+{"cua":["C:/isolated/cua-old","C:/isolated/cua-new"],"ict":["D:/isolated/ict"]}.
+Use lowercase letters, digits
+and underscores for project IDs. Each exact directory belongs to at most one
+project. Without a mapping, reuse matches the exact workspace as before.
+
+The mapping applies to child selection within the same parent chat and
+responsibility. A directory alias does not change the child's registered
+workspace, write lease, permissions, or native target. Keep a version or
+release label in the spawn or follow-up message. The first spawn in a mapped project uses the name returned by the router,
+for example workstream_cua_worker. Existing children keep their registered
+task names.
