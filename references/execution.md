@@ -220,9 +220,23 @@ For gateway-backed API and DeepSeek routes, generate one stable nonce and run `n
 $taskNonce = [guid]::NewGuid().ToString()
 node .\scripts\native-state.mjs reserve --workspace (Get-Location).Path --task-nonce $taskNonce --model MODEL_SLUG
 # spawn_agent now, then bind the real child
-node .\scripts\native-state.mjs bind --workspace (Get-Location).Path --task-nonce $taskNonce --child CHILD_THREAD_ID --model MODEL_SLUG
-node .\scripts\native-state.mjs finish --workspace (Get-Location).Path --task-nonce $taskNonce --child CHILD_THREAD_ID
+$bound = node .\scripts\native-state.mjs bind --workspace (Get-Location).Path --task-nonce $taskNonce --child CHILD_THREAD_ID --model MODEL_SLUG --slot worker --task-name workstream_example_worker | ConvertFrom-Json
+# After the host confirms the matching run has ended
+node .\scripts\native-state.mjs finish --workspace (Get-Location).Path --task-nonce $taskNonce --child CHILD_THREAD_ID --registration $bound.writer.registration
 ```
+
+Retain each successful bind receipt with its dispatch. Use its
+`writer.registration` for that dispatch's finish. When the same child binds
+again, the original nonce stays fixed and the new registration number is
+required. A delayed receipt cannot finish the newer binding. Registration
+numbers track writer bindings only and impose no reuse limit. Confirm the
+actual host run before finishing. A wait timeout or an interrupt request
+cannot establish completion. Use `complete` only for non-writer tasks.
+
+For API or DeepSeek agents, preserve the generated executor role. Use the
+stable `_explorer` suffix for read-only work and `_worker` for implementation.
+Switching provider never frees an existing project slot. Desktop work
+requires a native Codex model.
 
 The `SubagentStart` hook adds the instruction below to the newly started child's developer context when routing is enabled. Send just the task on `spawn_agent` only when the startup hook is trusted and enabled in the target chat's loaded scope and the working directory bound to the child exists and is usable. A shell tool's alternate `workdir` does not change the chat's working directory. If either condition is unconfirmed, include this instruction once with the initial native task. Check these conditions at dispatch, with no repeated checks for each tool or follow-up.
 

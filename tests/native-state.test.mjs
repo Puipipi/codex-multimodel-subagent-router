@@ -68,6 +68,8 @@ try {
   await dispatchTasks.finish({parentThreadId: "parent-A", childThreadId: "concurrent-api-child", status: "completed"});
   const followupIntent = await dispatchTasks.reserveDispatch({parentThreadId: "parent-A", taskNonce: "concurrent-api-gate-01", executor: "api", profileId: gatewayProfile, model: gatewayBinding.model, reuseChildThreadId: "concurrent-api-child"});
   equal(followupIntent.reuse_child_id, "concurrent-api-child", "a fresh follow-up intent is linked to its existing child");
+  await dispatchTasks.finish({parentThreadId:"parent-A",childThreadId:"concurrent-api-child"});
+  equal(await dispatchTasks.hasActiveGatewayExecutions(), true, "a duplicate completion cannot cancel a newer unbound follow-up");
   await dispatchTasks.cancelDispatch({parentThreadId: "parent-A", taskNonce: "concurrent-api-gate-01"});
   equal((await dispatchTasks.assertOwner("concurrent-api-child", "parent-A")).status, "completed", "cancelling a rejected follow-up preserves the prior terminal status");
   await dispatchTasks.reserveDispatch({parentThreadId: "parent-A", taskNonce: "concurrent-api-gate-01", executor: "api", profileId: gatewayProfile, model: gatewayBinding.model, reuseChildThreadId: "concurrent-api-child"});
@@ -171,8 +173,28 @@ try {
   equal(reserve.status, 0, "CLI reserve uses trusted CODEX_THREAD_ID without --parent");
   const bind = runCli(["bind", "--workspace", workspaceA, "--task-nonce", "cli-task-nonce", "--child", "cli-child", "--model", "deepseek/deepseek-flash", "--state-dir", cliState]);
   equal(bind.status, 0, "CLI bind records the actual child");
+  const leaseCli = new NativeWriterLease({stateDir:cliState});
+  const registryCli = new NativeTasks({stateDir:cliState});
+  const otherChild = {parentThreadId:"trusted-parent-A",childThreadId:"other-writer"};
+  await registryCli.begin({...otherChild,workspace:workspaceB,taskNonce:"other-task-nonce"});
+  const forWriter = (cmd,child,extra=[],task="cli-task-nonce") => runCli([cmd,"--workspace",workspaceA,
+    "--task-nonce",task,"--child",child,"--state-dir",cliState,...extra]);
+  const active = await leaseCli.get(workspaceA);
+  const registered = await registryCli.list();
+  equal(active.registration,1,"the writer receipt identifies the current binding");
+  equal(runCli(["complete","--child","cli-child","--state-dir",cliState]).status,1,"read-only completion cannot finish an active writer");
+  for (const attempt of [
+    ["finish","other-writer"], ["finish","cli-child",[],"wrong-nonce"],
+    ["finish","cli-child",["--status","running"]], ["finish","cli-child",["--status","timed_out"]],
+    ["bind","other-writer"], ["bind","cli-child",["--model","different"]],
+  ]) {
+    equal(forWriter(...attempt).status,1,"mismatched child, state or identity cannot change a writer lease");
+    assert.deepEqual(await leaseCli.get(workspaceA),active);
+    assert.deepEqual(await registryCli.list(),registered);
+  }
+  await assert.rejects(leaseCli.bind({workspace:workspaceA,...otherChild,taskNonce:"cli-task-nonce"}),/another child/);
   const whoA = runCli(["who", "--state-dir", cliState], { CODEX_THREAD_ID: "trusted-parent-A" });
-  equal(JSON.parse(whoA.stdout).owned.length, 1, "trusted parent sees its own child");
+  equal(JSON.parse(whoA.stdout).owned.length, 2, "trusted parent sees its own children");
   const whoB = runCli(["who", "--state-dir", cliState], { CODEX_THREAD_ID: "trusted-parent-B" });
   equal(JSON.parse(whoB.stdout).owned.length, 0, "another parent cannot see the child");
   const forged = runCli(["reserve", "--workspace", workspaceB, "--task-nonce", "forged-nonce", "--parent", "trusted-parent-B", "--state-dir", cliState]);
@@ -182,6 +204,20 @@ try {
   const finished = runCli(["finish", "--workspace", workspaceA, "--task-nonce", "cli-task-nonce", "--child", "cli-child", "--state-dir", cliState]);
   equal(finished.status, 0, "CLI finish releases the reservation");
   equal((await new NativeWriterLease({ stateDir: cliState }).get(workspaceA)), null, "finish releases the workspace lease");
+  const reservedAgain = await leaseCli.reserve({workspace:workspaceA,parentThreadId:"trusted-parent-A",taskNonce:"cli-task-nonce"});
+  equal(forWriter("finish","cli-child").status,1,"late finish cannot erase the next unbound reservation");
+  equal(forWriter("bind","cli-child",["--model","changed"]).status,1,"invalid model cannot claim a reserved lease");
+  assert.deepEqual(await leaseCli.get(workspaceA),reservedAgain);
+  const rebound = forWriter("bind","cli-child");
+  equal(rebound.status,0,"the original writer may resume");
+  const second = JSON.parse(rebound.stdout).writer;
+  equal(second.registration,2,"the existing task nonce can be reused with a new registration");
+  equal(forWriter("finish","cli-child").status,1,"unversioned first-run completion cannot release a later binding");
+  equal(forWriter("finish","cli-child",["--registration",String(active.registration)]).status,1,"a delayed first receipt cannot release a later binding");
+  assert.deepEqual(await leaseCli.get(workspaceA),{...second,owner:undefined});
+  equal((await registryCli.assertOwner("cli-child","trusted-parent-A")).status,"running","new work remains active");
+  equal(forWriter("finish","cli-child",["--status","interrupted","--registration",String(second.registration)]).status,0,"the matching interruption can finish the writer");
+  equal(await leaseCli.get(workspaceA),null,"the matching writer is released");
 
   const readonlyState = path.join(root, "readonly-api-state");
   const readonlyProfile = "abcdefabcdefabcdefabcdef";

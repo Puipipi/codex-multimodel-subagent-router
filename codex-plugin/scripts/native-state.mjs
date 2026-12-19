@@ -5,10 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadRouterSettings, packagedLocalAppData } from "./native-api-settings.mjs";
 import {
-  canonicalWorkspace, hashThread, resolveStateDir, withFileLock, writeJsonAtomic,
+  canonicalWorkspace, normalizePathForMatch, hashThread, resolveStateDir, withFileLock, writeJsonAtomic,
 } from "./plugin-state.mjs";
 
 export const AUTHORITY_FENCE_MAX_IDS = 512;
+const FINISHED_STATUSES = new Set(["idle", "completed", "complete", "interrupted", "closed", "error", "failed", "context_exhausted"]);
 
 export function authorityFencePath(stateDir) {
   return path.join(resolveStateDir(stateDir), "subagent-authority-fence.json");
@@ -130,6 +131,14 @@ function sameBinding(left, right) {
   return JSON.stringify(normalizeBinding(left)) === JSON.stringify(normalizeBinding(right));
 }
 
+async function sameWorkspace(original, requested) {
+  const key = normalizePathForMatch(original);
+  if (key && key === normalizePathForMatch(requested)) return true;
+  // Accept filesystem aliases of the same directory. A project mapping alone
+  // never transfers a writer lease to another checkout.
+  return await canonicalWorkspace(original) === await canonicalWorkspace(requested);
+}
+
 function assertFollowupTargetAuthority(stateDir, owner, target, tasks) {
   const exact = Object.hasOwn(tasks, target) ? tasks[target] : null;
   if (exact && exact.owner !== owner) throw new Error("This child thread belongs to another parent chat");
@@ -186,7 +195,7 @@ export class NativeTasks {
     });
   }
 
-  async begin({ parentThreadId, childThreadId, model, workspace = null, taskNonce = null, binding = null, slot = null, taskName = null, laneId = null, scope = null, handoffSummary = null }) {
+  async begin({ parentThreadId, childThreadId, model, workspace = null, taskNonce = null, binding = null, slot = null, taskName = null, laneId = null, scope = null, handoffSummary = null }, {writer = false} = {}) {
     const parent = parentId(parentThreadId);
     const child = childId(childThreadId);
     const task = taskNonce === null || taskNonce === undefined ? null : nonce(taskNonce);
@@ -198,12 +207,13 @@ export class NativeTasks {
     const normalizedHandoff = typeof handoffSummary === "string" && handoffSummary.trim()
       ? handoffSummary.replace(/\s+/g, " ").trim().slice(0, 240)
       : null;
-    return this._mutate((data) => {
+    return this._mutate(async (data) => {
       const existing = data.tasks[child];
       if (existing && existing.owner !== hashThread(parent)) {
         throw new Error("This child thread belongs to another parent chat");
       }
       if (existing?.native_explorer || existing?.native_computer_use) throw new Error("A registered native explorer or desktop child cannot be rebound through a writer or gateway");
+      if (existing?.writer_registration && !writer) throw new Error("An active writer must use its workspace lease");
       if (existing) {
         assertReopenAuthorityAllowed(this.stateDir, existing, child);
       } else {
@@ -225,6 +235,21 @@ export class NativeTasks {
       }
       if (existing?.task_nonce && task && existing.task_nonce !== task) {
         throw new Error("This child's task nonce cannot be changed");
+      }
+      if (existing?.model && model != null && existing.model !== model) {
+        throw new Error("This child's model cannot be changed on follow-up");
+      }
+      if ((existing?.slot && normalizedSlot && existing.slot !== normalizedSlot)
+          || (existing?.task_name && normalizedTaskName && existing.task_name !== normalizedTaskName)) {
+        throw new Error("This child's slot and workstream cannot be changed on follow-up");
+      }
+      if (existing?.workspace && workspace != null && !await sameWorkspace(existing.workspace, workspace)) {
+        throw new Error("This child's registered workspace cannot be changed on follow-up");
+      }
+      const owner = hashThread(parent);
+      if (Object.values(data.tasks).some(row => row.child_thread_id !== child && row.owner === owner &&
+          ((task && row.task_nonce === task) || (normalizedTaskName?.startsWith("workstream_") && row.task_name === normalizedTaskName)))) {
+        throw new Error("This native workstream or task nonce is already bound to another child");
       }
       const gatewayBinding = bound && ['api', 'deepseek'].includes(bound.executor) ? bound : null;
       let gatewayReservation = null;
@@ -253,9 +278,10 @@ export class NativeTasks {
       const effectiveLaneId = normalizedLaneId || existing?.lane_id || null;
       const effectiveScope = normalizedScope || existing?.scope || null;
       const effectiveHandoff = normalizedHandoff || existing?.handoff_summary || null;
+      const registration = (Number(existing?.turn_count) || 0) + 1;
       data.tasks[child] = {
         child_thread_id: child,
-        owner: hashThread(parent),
+        owner,
         task_nonce: existing?.task_nonce || task,
         model: bound ? bound.model : (typeof model === "string" ? model : existing?.model ?? null),
         ...(bound ? { binding: bound } : {}),
@@ -268,8 +294,9 @@ export class NativeTasks {
           reopen_authority_revoked: true,
           ...(existing.reopen_authority_conflict_reason ? { reopen_authority_conflict_reason: existing.reopen_authority_conflict_reason } : {}),
         } : {}),
-        turn_count: (Number(existing?.turn_count) || 0) + 1,
-        workspace,
+        turn_count: registration,
+        ...(writer ? {writer_registration: registration} : {}),
+        workspace: existing?.workspace ?? workspace,
         status: "running",
         created_at: existing?.created_at ?? at,
         updated_at: at,
@@ -437,23 +464,36 @@ export class NativeTasks {
     });
   }
 
-  async finish({ parentThreadId, childThreadId, status = "completed", handoffSummary = null, scope = null }) {
+  async finish({ parentThreadId, childThreadId, status = "completed", handoffSummary = null, scope = null, writer = null }) {
     const parent = parentId(parentThreadId);
     const child = childId(childThreadId);
+    if (!FINISHED_STATUSES.has(status)) {
+      throw new Error("A terminal task status is required to finish a child");
+    }
     const normalizedHandoff = typeof handoffSummary === "string" && handoffSummary.trim()
       ? handoffSummary.replace(/\s+/g, " ").trim().slice(0, 240)
       : null;
     const normalizedScope = typeof scope === "string" && scope.trim()
       ? scope.trim().slice(0, 120)
       : null;
-    return this._mutate((data) => {
+    return this._mutate(async (data) => {
       const existing = data.tasks[child];
       if (!existing || existing.owner !== hashThread(parent)) throw new Error("This child thread belongs to another parent chat");
+      if (writer && (existing.child_thread_id !== child || existing.task_nonce !== writer.task_nonce ||
+          !existing.workspace || !await sameWorkspace(existing.workspace, writer.workspace))) {
+        throw new Error("Writer registration does not match the lease");
+      }
+      if (existing.writer_registration != null && existing.writer_registration !== writer?.registration) {
+        throw new Error("An active writer requires finish with the matching workspace lease");
+      }
+      delete existing.writer_registration;
+      const wasFinished = FINISHED_STATUSES.has(existing.status);
       existing.status = status;
       existing.updated_at = new Date().toISOString();
       if (normalizedHandoff) existing.handoff_summary = normalizedHandoff;
       if (normalizedScope) existing.scope = normalizedScope;
-      if (['idle', 'completed', 'error', 'interrupted', 'context_exhausted', 'closed'].includes(status)) {
+      // A duplicate receipt for the previous run cannot consume a new dispatch.
+      if (!wasFinished) {
         for (const [task, intent] of Object.entries(data.dispatches)) {
           if (intent?.owner === existing.owner && intent.reuse_child_id === child) delete data.dispatches[task];
         }
@@ -548,7 +588,7 @@ export class NativeTasks {
       const executor = task.binding?.executor;
       const legacyDeepseek = !executor && typeof task.model === 'string' && /deepseek/i.test(task.model);
       const gatewayExecutor = executor === 'deepseek' || executor === 'api' || legacyDeepseek;
-      return gatewayExecutor && !['idle', 'completed', 'error', 'interrupted', 'context_exhausted', 'closed'].includes(task.status);
+      return gatewayExecutor && !FINISHED_STATUSES.has(task.status);
     });
   }
 }
@@ -597,21 +637,60 @@ export class NativeWriterLease {
     });
   }
 
-  async bind({ workspace, parentThreadId, taskNonce, childThreadId }) {
+  // Lock order for both operations: workspace lease, then native registry.
+  async _withWriter({ workspace, parentThreadId, taskNonce, childThreadId }, operation) {
     const owner = hashThread(parentId(parentThreadId));
     const task = nonce(taskNonce);
     const child = childId(childThreadId);
     const paths = await this._paths(workspace);
     return withFileLock(paths.guard, async () => {
       const existing = await readJson(paths.lease);
-      if (!existing || existing.owner !== owner || existing.task_nonce !== task) {
+      if (!existing || existing.owner !== owner || existing.task_nonce !== task || existing.workspace !== paths.canonical) {
         throw new Error("The workspace reservation changed before the native child was bound; refusing to continue");
       }
+      if (existing.child_thread_id && existing.child_thread_id !== child) {
+        throw new Error("This writer reservation is already bound to another child");
+      }
+      return operation(paths, existing, child);
+    });
+  }
+
+  async bind(identity, registration = null) {
+    return this._withWriter(identity, async (paths, existing, child) => {
+      if (existing.state !== "reserved" && !(existing.state === "active" && existing.child_thread_id === child)) {
+        throw new Error("Invalid writer reservation state");
+      }
+      // Leave the reservation untouched if ownership, model or provider checks fail.
+      const task = registration && await new NativeTasks({stateDir:this.stateDir}).begin({
+        ...registration, parentThreadId:identity.parentThreadId, childThreadId:child,
+        workspace:paths.canonical, taskNonce:existing.task_nonce,
+      }, {writer:true});
+      if (task) existing.registration = task.writer_registration;
       existing.child_thread_id = child;
       existing.state = "active";
       existing.updated_at = new Date().toISOString();
       await writeJsonAtomic(paths.lease, existing);
-      return { ...existing, owner: undefined };
+      const writer = { ...existing, owner: undefined };
+      return task ? {task, writer} : writer;
+    });
+  }
+
+  async finish(identity, receipt) {
+    return this._withWriter(identity, async (paths, existing, child) => {
+      if (existing.state !== "active" || existing.child_thread_id !== child) {
+        throw new Error("Only the active writer can finish this reservation");
+      }
+      // Nonces are deliberately stable. A later binding of the same child
+      // requires its own receipt to distinguish old unversioned callbacks.
+      if ((existing.registration > 1 || receipt.registration !== undefined)
+          && String(existing.registration) !== String(receipt.registration)) {
+        throw new Error("Use --registration with writer.registration from the matching bind receipt");
+      }
+      const task = await new NativeTasks({stateDir:this.stateDir}).finish({
+        ...receipt, parentThreadId:identity.parentThreadId, childThreadId:child, writer:existing,
+      });
+      await unlink(paths.lease);
+      return {task, released:true};
     });
   }
 
@@ -687,13 +766,10 @@ async function main(argv) {
       model: get("model"),
     };
     const hasBinding = ["executor", "profile-id", "role", "provider-id"].some((name) => bindingValues[name] !== undefined);
-    const writer = await new NativeWriterLease({ stateDir }).bind({ workspace, parentThreadId: parent, taskNonce, childThreadId: child });
-    const task = await new NativeTasks({ stateDir }).begin({
-      parentThreadId: parent,
-      childThreadId: child,
+    const {task, writer} = await new NativeWriterLease({ stateDir }).bind({
+      workspace, parentThreadId: parent, taskNonce, childThreadId: child,
+    }, {
       model: get("model"),
-      workspace,
-      taskNonce,
       slot: get("slot"),
       taskName: get("task-name"),
       binding: hasBinding ? bindingValues : null,
@@ -744,14 +820,14 @@ async function main(argv) {
   }
   if (command === "finish") {
     const child = get("child");
-    const task = await new NativeTasks({ stateDir }).finish({
-      parentThreadId: parent,
-      childThreadId: child,
+    const {task, released} = await new NativeWriterLease({ stateDir }).finish({
+      workspace, parentThreadId: parent, taskNonce, childThreadId: child,
+    }, {
+      registration: get("registration"),
       status: get("status") || "completed",
       handoffSummary: get("handoff-summary"),
       scope: get("scope"),
     });
-    const released = await new NativeWriterLease({ stateDir }).release({ workspace, parentThreadId: parent, taskNonce });
     let gitAudit = null;
     if (workspace && taskNonce) {
       const auditPath = path.join(resolveStateDir(stateDir), "git-audits", `${createHash("sha256").update(taskNonce).digest("hex")}.json`);
@@ -797,7 +873,7 @@ async function main(argv) {
     process.stdout.write(JSON.stringify(result) + "\n");
     return;
   }
-  throw new Error("usage: native-state.mjs <reserve|bind|finish|record|record-native|complete|dispatch-cancel|who|binding> --workspace PATH [--slot SLOT] [--task-name NAME] [--task-nonce ID] [--child ID] [--model MODEL] [--executor NAME --profile-id ID --role ROLE --provider-id ID] [--state-dir PATH]");
+  throw new Error("usage: native-state.mjs <reserve|bind|finish|record|record-native|complete|dispatch-cancel|who|binding> --workspace PATH [--slot SLOT] [--task-name NAME] [--task-nonce ID] [--child ID] [--registration NUMBER] [--model MODEL] [--executor NAME --profile-id ID --role ROLE --provider-id ID] [--state-dir PATH]");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -23,6 +23,8 @@ node (Join-Path $env:USERPROFILE '.codex/skills/codex-multimodel-subagent-router
 
 准备派发且不确定已有子代理时，先运行 `node scripts/route.mjs --roster --workspace <absolute-path> --json`。同一会话优先续派给同项目、同职责、同执行器和同模型的已有代理，跨目标也可以沿用原工作线。用 `--slot` 和 `--workstream` 解析本轮派发。首派说明责任范围与验收证据，同类小改合并，高风险改动的独立验收发现交回原负责人。每会话的新建预算在设置面板单独配置。预算用完后，符合原有权限检查的续派仍可进行。
 
+写入任务保留本次 `native-state.mjs bind` 返回的 `writer.registration`。核实对应的宿主任务已结束后，向 `finish` 传 `--registration` 和本次登记号。复用原代理时保留原工作目录和任务标识，重新绑定后使用新的登记号。等待超时或请求中断不能证明结束。
+
 ## 五个不变量
 
 Windows 沙箱可以只读核对宿主已有登记，登记和写租约更新仍由原宿主完成。区分登记次数和宿主完成轮数。若 `host_inventory_unavailable` 或 `host_turn_unconfirmed`，在原宿主核对目标和最新轮次。`notLoaded` 本身不表示关闭。仅在最新轮次已结束、归属、权限、模型和租约均匹配时，向原目标续派一次实际任务。失败保留原始报错，不自动重试或新建。

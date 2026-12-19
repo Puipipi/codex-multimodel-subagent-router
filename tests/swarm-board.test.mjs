@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,writeFile,readFile,readdir,rm} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {createPluginMcp} from '../scripts/plugin-mcp.mjs';
@@ -84,9 +84,21 @@ try {
   const text = prompt.output.hookSpecificOutput.additionalContext;
   assert.match(text,/协作看板待办 2，待验收 1/);
   assert.doesNotMatch(text,/UTF-8|Fix parser/);
-  assert.equal((await act('r','verify',6,'checked diff and tests')).state,'verified');
+  for (let n=0;n<28;n++) await act('p','note',6+n,'Review update '+n);
+  const pending = (await read('r','parser')).task;
+  assert.equal(pending.history.length,24);
+  assert.deepEqual(pending.evidence.map(e=>[e.revision,e.action,e.actor,e.note]),[
+    [3,'submit',assign.assignee,'Parser diff + 3 tests'],
+    [4,'request_changes',assign.verifier,'@workstream_ict_worker add UTF-8 test'],
+    [6,'submit',assign.assignee,'UTF-8 fixed'],
+  ]);
+  await assert.rejects(act('r','verify',6,'stale after notes'),/stale/);
+  assert.equal((await act('r','verify',34,'checked diff and tests')).state,'verified');
   await assert.rejects(act('r','verify',6,'duplicate'),/stale/);
-  assert.equal((await read('p','parser')).task.history.length,7);
+  const approved = (await read('p','parser')).task;
+  assert.equal(approved.history.length,24);
+  assert.equal(approved.evidence.at(-1).action,'verify');
+  assert.equal(approved.evidence.at(-1).revision,35);
   const changeDep = (actor,action,revision,note) => send(actor,{action,id:'tests',revision,note});
   await changeDep('w','start',1,'Ready now');
   await changeDep('w','block',2,'Missing fixture');
@@ -95,6 +107,23 @@ try {
   await changeDep('w','submit',5,'Passed all fixtures');
   await changeDep('p','verify',6,'Rechecked');
   assert.equal((await read('p')).monitor,'complete');
+  // Simulate a pre-upgrade board whose submission had already rolled out.
+  await send('p',{...assign,id:'legacy'});
+  const legacy = (actor,action,revision,note) => send(actor,{action,id:'legacy',revision,note});
+  await legacy('w','start',1);
+  await legacy('w','submit',2,'No longer in history');
+  const dir = path.join(stateDir,'swarm');
+  const file = path.join(dir,(await readdir(dir)).find(name=>name.endsWith('.json')));
+  const board = JSON.parse(await readFile(file,'utf8'));
+  const oldTask = board.tasks.find(task=>task.id==='legacy');
+  oldTask.history = oldTask.history.filter(event=>event.action!=='submit');
+  delete oldTask.archivedEvidence;
+  await writeFile(file,JSON.stringify(board));
+  await assert.rejects(legacy('r','verify',3,'no evidence'),/evidence unavailable/);
+  await legacy('r','request_changes',3,'Resubmit lost evidence');
+  await legacy('w','start',4);
+  await legacy('w','submit',5,'Fresh evidence');
+  assert.equal((await legacy('r','verify',6,'Rechecked')).state,'verified');
   const desktop = {...assign,workspace:moved,assignee:'workstream_cua_computer_use',verifier:'parent',writes:[]};
   await send('p',desktop);
   assert.equal((await send('c',{workspace:cua,action:'read'})).open,1);
@@ -109,6 +138,18 @@ try {
   assert.equal(quiet([{...review,host_turn_unconfirmed:true}]),'unconfirmed_or_active');
   assert.equal(quiet([review,{reusable:false}]),'unconfirmed_or_active');
   assert.equal(quiet([]),'unconfirmed_or_active');
+  // Every open item must remain discoverable even when its id is unknown.
+  const ids = Array.from({length:26},(_,i)=>'audit-'+i);
+  for (const id of ids) await send('p',{...assign,id,writes:[]});
+  const first = await read('w');
+  assert.equal(first.open,26);
+  assert.equal(first.next.length,24);
+  assert.equal(first.next_offset,24);
+  const last = await send('w',{action:'read',offset:first.next_offset});
+  assert.equal(last.next_offset,null);
+  assert.deepEqual([...first.next,...last.next].map(row=>row.id),ids);
+  await assert.rejects(send('w',{action:'read',offset:-1}),/offset/);
+  await assert.rejects(send('w',{action:'read',id:ids[0],offset:1}),/offset/);
   await send('p',{...assign,id:'another'});
   const changed = JSON.parse(original);
   changed.tasks.w.reopen_authority_revoked = true;

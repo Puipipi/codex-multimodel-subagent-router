@@ -260,7 +260,7 @@ try {
     'recorded_running', 'a cache timeout does not retire a running child');
   await tasks.finish({ parentThreadId: parentId, childThreadId: 'child-wrk-warm', status: 'completed' });
 
-  // Busy explorer allows parallel read-only explorer spawn when no idle explorer exists
+  // An occupied explorer slot must not be duplicated under a new label.
   await tasks.begin({
     parentThreadId: parentId,
     childThreadId: 'child-exp-busy',

@@ -7,7 +7,7 @@ import { defaultRouterSettingsPath, loadRouterSettings } from "./native-api-sett
 import { effectiveRouterEnabled } from "./native-api-settings.mjs";
 import { ensureNativeApiDispatch } from "./native-api-install.mjs";
 import { defaultNativeApiDir } from "./native-api-manager.mjs";
-import { defaultModelsCachePath } from "./native-model-catalog.mjs";
+import { defaultModelsCachePath, resolveLunaModel } from "./native-model-catalog.mjs";
 import { resolveCurrentMainModel } from "./native-current-model.mjs";
 import { enableOwnedExecutionsForDispatch, finalizePendingDisable } from "./native-execution-lifecycle.mjs";
 import { readUpgradeGuardStatus } from "./native-upgrade-status.mjs";
@@ -15,12 +15,6 @@ import { assertGatewayBackendReady } from "./native-api-bootstrap-gate.mjs";
 import { NativeTasks } from "./native-state.mjs";
 
 export { defaultModelsCachePath, nativeModelOptionsFromCache, readNativeModelOptions } from "./native-model-catalog.mjs";
-
-const LUNA_MAP = {
-  "gpt-6.1-sol": "gpt-6-luna",
-  "gpt-6-sol": "gpt-6-luna",
-  "gpt-5.6-sol": "gpt-5.6-luna",
-};
 
 export function modelsFromCache(cache) {
   if (!cache || !Array.isArray(cache.models)) throw new Error("models_cache.json has no models");
@@ -61,16 +55,9 @@ export function resolveNativeAgent({ executor, mainModel, models = [], apiProfil
       fork_turns: "none",
     };
   }
-  const available = new Set(models);
-  const preferred = LUNA_MAP[mainModel];
-  const lunaModels = models.filter((slug) => /luna/i.test(slug));
-  const model = (preferred && available.has(preferred) ? preferred : null)
-    || lunaModels.find((slug) => /^gpt-6-luna$/i.test(slug))
-    || lunaModels[0];
-  if (!model) throw new Error("No supported native Luna model is present in the current catalog; do not invent one");
   return {
     executor: "luna",
-    model,
+    model: resolveLunaModel(mainModel, models),
     fork_turns: "none",
   };
 }

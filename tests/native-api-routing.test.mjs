@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { decideRoute } from "../scripts/route.mjs";
+import { decideRoute as resolveRoute } from "../scripts/route.mjs";
 import { resolveNativeAgent } from "../scripts/native-agent.mjs";
 import { createApiProfile, createDefaultRouterSettings } from "../scripts/native-api-settings.mjs";
 import { buildNotification, isChildExecutor, notificationKey } from "../scripts/route-hook.mjs";
 
+// The default routing contract must not depend on an installed gateway or its upgrade status.
+const decideRoute = options => resolveRoute({guardStatus:{state:"unmanaged"}, ...options});
 let checks = 0;
 function equal(actual, expected, message) { assert.equal(actual, expected, message); checks += 1; }
 function ok(actual, message) { assert.ok(actual, message); checks += 1; }
@@ -33,7 +35,7 @@ const scheduled = {
   profiles: { [profile.profileId]: profile },
 };
 
-const defaultRoute = await decideRoute({ at: "2026-10-19T10:00:00+08:00" });
+const defaultRoute = await decideRoute({ at: "2026-10-19T10:00:00+08:00", routerSettings: createDefaultRouterSettings() });
 equal(defaultRoute.executor, "luna", "no API settings keeps the existing peak-Luna default");
 
 const fixedRoute = await decideRoute({ at: "2026-10-17T10:00:00+08:00", routerSettings: fixed });

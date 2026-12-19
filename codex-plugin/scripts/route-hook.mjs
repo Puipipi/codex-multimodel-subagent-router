@@ -260,16 +260,25 @@ export async function handleHook({
     .find(value => typeof value === 'string' && value.trim());
   const nativeTasks = new NativeTasks({ stateDir: poolStateDir });
   const computerUseOff = settings.enabled && settings.computerUseExecutor === 'off';
+  const checkSpawn = settings.enabled && tool === 'spawn_agent';
+  const toolInput = input.tool_input ?? {};
+  const explicitModel = typeof toolInput.model === 'string' ? toolInput.model.trim() : '';
+  const denySpawn = (reason, message, route) => ({reason, route, output: {hookSpecificOutput: {
+    hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: message, additionalContext: message,
+  }}});
   const denyComputerUse = () => ({reason: 'computer_use_disabled', output: {hookSpecificOutput: {
     hookEventName: event, permissionDecision: 'deny',
     permissionDecisionReason: '电脑操作子代理派发已关闭。请勿新建或续派专用电脑操作子代理。',
   }}});
-  if (computerUseOff && tool === 'spawn_agent') {
-    const {inferSlot} = await import('./native-slot-pool.mjs');
-    const args = input.tool_input ?? {};
-    if (inferSlot({taskName: args.task_name, agentRole: args.agent_type, model: args.model}) === 'computer-use') {
-      return denyComputerUse();
-    }
+  const poolMod = checkSpawn ? await loadSlotPoolModule() : null;
+  if (checkSpawn && !poolMod) return denySpawn('slot_pool_unavailable', '无法加载子代理登记检查，请先核对原工作线。');
+  const requestedSlot = poolMod?.inferSlot({
+    taskName: toolInput.task_name, agentRole: toolInput.agent_type, model: explicitModel,
+  });
+  const gatewaySelector = poolMod?.gatewaySelectorForRole(toolInput.agent_type);
+  if (computerUseOff && requestedSlot === 'computer-use') return denyComputerUse();
+  if (gatewaySelector && requestedSlot === 'computer-use') {
+    return denySpawn('computer_use_requires_native', '电脑操作需要原生 Codex 模型，不能派给 API 或 DeepSeek 网关代理。');
   }
   let currentThreadIsChild = false;
   let nativeSnapshotChecked = false;
@@ -300,6 +309,7 @@ export async function handleHook({
           hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
         }}};
       }
+      if (checkSpawn) return denySpawn('registry_unavailable', '无法读取子代理登记，请先核对原工作线。');
       throw error;
     }
   }
@@ -317,6 +327,9 @@ export async function handleHook({
   try {
     route = await decideRoute({
       at,
+      executor: gatewaySelector,
+      taskKind: requestedSlot === 'computer-use' && settings.computerUseExecutor !== 'inherit' ? 'computer-use' : 'generic',
+      resolveLunaForSpawn: checkSpawn && !explicitModel,
       sessionId: routeSessionId,
       mainModel: typeof input?.model === 'string' ? input.model : undefined,
       currentModelThreadId: recordedThreadId?.trim(),
@@ -325,34 +338,21 @@ export async function handleHook({
       routerSettings: settings,
     });
   } catch (error) {
-    if (event === 'PreToolUse' && tool === 'spawn_agent' && settings.enabled
-        && settings.newChildBudget !== null && settings.newChildBudget !== undefined) {
-      const msg = `[codex-multimodel-subagent-router] 路由器无法确认本次新建请求的执行器，已按配置的累计上限阻止派发（${error.message}）。`;
-      return {reason: 'new_child_budget_reservation_failed', newChildBudgetAction: 'deny', output: {hookSpecificOutput: {
-        hookEventName: event, additionalContext: msg, permissionDecision: 'deny', permissionDecisionReason: msg,
-      }}};
-    }
-    throw error;
+    if (!checkSpawn) throw error;
+    // The catalog may be missing or malformed. Do not echo its contents or
+    // infer that an occupied lane is empty when model selection fails.
+    route = {phase:'disabled', source:'route_unavailable', executor:'off', profileId:null};
   }
 
-  // PreToolUse spawn_agent / collaborationspawn_agent reuse guard:
-  // If an idle warm slot already exists for this (slot, model), steer the parent
-  // to reuse it via followup_task instead of spawning a one-shot cold child.
+  // A provider guard disables gateway selection, not native ownership checks.
   let newChildBudgetAction = null;
   let budgetReservation = null;
-  if (tool === 'spawn_agent' && route.executor !== 'off') {
-    const poolMod = await loadSlotPoolModule();
-    if (poolMod) {
-      const toolInput = input?.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
-      const requestedModel = (typeof toolInput.model === 'string' && toolInput.model.trim())
-        || route.native_spawn?.model
-        || route.native_spawn?.resolved_model
-        || null;
-      const requestedSlot = poolMod.inferSlot({
-        agentRole: typeof toolInput.agent_type === 'string' ? toolInput.agent_type : null,
-        model: requestedModel,
-        taskName: typeof toolInput.task_name === 'string' ? toolInput.task_name : null,
-      });
+  if (checkSpawn) {
+    try {
+      const requestedModel = gatewaySelector ? route.native_spawn?.resolved_model ?? null
+        : explicitModel || route.native_spawn?.model || route.native_spawn?.resolved_model || null;
+      const explicitNative = explicitModel && [undefined, null, 'worker', 'explorer', 'default', 'computer-use'].includes(toolInput.agent_type);
+      const laneExecutor = route.executor === 'off' ? (explicitNative ? 'native' : null) : route.executor;
       const hookWorkspace = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : null;
       const alloc = await poolMod.resolveSlotAllocation({
         parentThreadId: recordedThreadId?.trim() || sessionId,
@@ -361,13 +361,14 @@ export async function handleHook({
         workstream: toolInput.task_name,
         slot: requestedSlot,
         role: typeof toolInput.agent_type === 'string' ? toolInput.agent_type : null,
-        executor: route.executor,
+        executor: laneExecutor,
         model: requestedModel,
         profileId: route.profileId,
         stateDir: poolStateDir,
         now: at,
         includeSqlite,
-      }).catch(() => null);
+      });
+      if (!alloc) throw new Error('Missing slot allocation');
       if (alloc?.action === 'spawn_agent' && toolInput.task_name !== alloc.recommended_task_name) {
         const msg = '[codex-multimodel-subagent-router] Use the stable project and role task_name ' +
           alloc.recommended_task_name + '. Put the release, branch, directory, and task details in message.';
@@ -473,6 +474,14 @@ export async function handleHook({
           reason: 'single_concurrency_slot_busy',
         };
       }
+      if (route.source === 'route_unavailable') {
+        return denySpawn(route.source, '无法确认本次新建请求的执行器，请核对模型目录和路由设置。', route);
+      }
+      if (route.source === 'guard_disabled' && !explicitNative) {
+        return denySpawn(route.source, 'API 兼容检查未通过，不能新建网关代理或自动切换执行器。', route);
+      }
+    } catch {
+      return denySpawn('slot_pool_unavailable', '无法核验子代理工作线，暂不新建。', route);
     }
   }
 

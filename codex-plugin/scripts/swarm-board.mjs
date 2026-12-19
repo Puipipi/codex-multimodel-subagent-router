@@ -15,6 +15,7 @@ export const SWARM_TOOL = {
   inputSchema:{type:'object', required:['action','workspace'], additionalProperties:false, properties:{
     action:{type:'string',enum:actions}, workspace:{type:'string',description:'Absolute project workspace'},
     id:label, revision:{type:'integer',minimum:1}, assignee:{type:'string'}, verifier:{type:'string'},
+    offset:{type:'integer',minimum:0,description:'For read without id, pass next_offset to list the next page of open tasks.'},
     brief:line, scope:line, acceptance:line, note:line,
     writes:{type:'array',maxItems:24,items:{type:'string'},description:'Owned relative paths for worker edits. Omit for read-only work.'},
     depends_on:{type:'array',maxItems:16,items:label},
@@ -22,6 +23,8 @@ export const SWARM_TOOL = {
   _meta:{ui:{visibility:['model','app']}},
 };
 const terminal = task => ['verified','cancelled'].includes(task.state);
+const isEvidence = event => ['submit','request_changes','verify'].includes(event.action);
+const evidenceFor = task => [...(task.archivedEvidence ?? []), ...task.history.filter(isEvidence)];
 const current = task => terminal(task) ? null : task.state === 'blocked' ? 'parent'
   : task.state === 'in_review' ? task.verifier : task.assignee;
 
@@ -80,22 +83,26 @@ async function load(file) {
   }
   let board;
   try { board = JSON.parse(raw); } catch { throw new Error('Unreadable board'); }
-  if (board?.version !== 1 || !Array.isArray(board.tasks) || board.tasks.some(t => !validId(t?.id) || !Array.isArray(t.history))) throw new Error('Invalid board');
+  if (board?.version !== 1 || !Array.isArray(board.tasks) || board.tasks.some(t => !validId(t?.id)
+      || !Array.isArray(t.history) || (t.archivedEvidence !== undefined && !Array.isArray(t.archivedEvidence)))) {
+    throw new Error('Invalid board');
+  }
   return board;
 }
-function summary(tasks,actor) {
+function summary(tasks,actor,offset=0) {
   const counts = {};
   for (const task of tasks) counts[task.state] = (counts[task.state] ?? 0) + 1;
   const open = tasks.filter(t => !terminal(t));
+  open.sort((a,b)=>Number(current(b) === actor) - Number(current(a) === actor));
+  const page = open.slice(offset,offset+24);
   const mentions = [];
-  if (actor) for (const task of open) {
+  if (actor) for (const task of page) {
     const latest = task.history.findLast(event => event.actor !== actor &&
       event.note?.match(/@[a-z0-9_]+/gi)?.includes('@'+actor));
     if (latest) mentions.push({id:task.id,from:latest.actor,revision:latest.revision});
   }
-  open.sort((a,b)=>Number(current(b) === actor) - Number(current(a) === actor));
-  return {counts,open:open.length,mentions:mentions.slice(-24),
-    next:open.slice(0,24).map(t=>({id:t.id,revision:t.revision,state:t.state,actor:current(t)}))};
+  return {counts,open:open.length,mentions,next_offset:offset+page.length<open.length ? offset+page.length : null,
+    next:page.map(t=>({id:t.id,revision:t.revision,state:t.state,actor:current(t)}))};
 }
 export async function boardReminder({stateDir,parentThreadId,workspace,projectWorkspaces}) {
   if (!parentThreadId || !normalizePathForMatch(workspace)) return '';
@@ -159,6 +166,14 @@ function update(task, args, team, board, settings) {
       task.state = 'in_review'; return;
     case 'verify': case 'request_changes':
       if (!isReviewer || state !== 'in_review') break;
+      // Older boards may already have discarded the submission. A reviewer
+      // can still return the task to the same owner for a fresh submission.
+      if (args.action === 'verify') {
+        const submission = evidenceFor(task).at(-1);
+        if (submission?.action !== 'submit' || submission.actor !== task.assignee || !submission.note) {
+          throw new Error('Submission evidence unavailable. Request changes so the owner can resubmit.');
+        }
+      }
       task.state = args.action === 'verify' ? 'verified' : 'changes_requested'; return;
     case 'cancel':
       if (actor !== 'parent') break;
@@ -169,16 +184,19 @@ function update(task, args, team, board, settings) {
   throw new Error('Actor or task state does not permit this action');
 }
 function visible(task) {
-  const {ownerKey,reviewKey,...view} = task;
-  return {...view,next:current(task)};
+  const {ownerKey,reviewKey,archivedEvidence,...view} = task;
+  return {...view,evidence:evidenceFor(task),next:current(task)};
 }
 export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
   if (!threadId || !args || !actions.includes(args.action)) throw new Error('Missing identity or invalid action');
   const {action,id} = args;
   const allowed = ['action','workspace','id',...(action === 'assign'
     ? ['brief','scope','acceptance','assignee','verifier','writes','depends_on']
-    : action === 'read' ? [] : ['revision','note'])];
+    : action === 'read' ? ['offset'] : ['revision','note'])];
   if (Object.keys(args).some(k => !allowed.includes(k))) throw new Error('Unexpected board argument');
+  if (args.offset !== undefined && (id !== undefined || !Number.isSafeInteger(args.offset) || args.offset < 0)) {
+    throw new Error('Use a nonnegative offset only when listing open tasks without an id');
+  }
   if ((id !== undefined || action !== 'read') && !validId(id)) throw new Error('A short lowercase task id is required');
   const settings = await loadRouterSettings(settingsPath);
   const project = projectKey(args.workspace,settings.projectWorkspaces);
@@ -189,7 +207,7 @@ export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
     const {tasks} = await load(file);
     const task = id && tasks.find(t=>t.id===id);
     if (id && !task) throw new Error('Unknown board task');
-    const result = {actor:team.actor,...summary(tasks,team.actor)};
+    const result = {actor:team.actor,...summary(tasks,team.actor,args.offset)};
     if (task) result.task = visible(task);
     if (team.actor === 'parent') {
       result.members = [...team.members].filter(([,m])=>m).map(([name,m])=>({name,slot:m.slot}));
@@ -214,7 +232,12 @@ export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
     }
     const note = ['assign','start'].includes(action) && args.note === undefined ? null : clean(args.note);
     task.history.push({revision:++task.revision,actor:team.actor,action,note,at:new Date().toISOString()});
-    task.history = task.history.slice(-24);
+    // Keep the existing recent-history contract. Persist displaced review
+    // events once, without copying ordinary chatter into a second log.
+    if (task.history.length > 24) {
+      const displaced = task.history.splice(0,task.history.length-24).filter(isEvidence);
+      if (displaced.length) (task.archivedEvidence ??= []).push(...displaced);
+    }
     await writeJsonAtomic(file,board);
     return {id,state:task.state,revision:task.revision,next:current(task)};
   });

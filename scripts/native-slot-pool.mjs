@@ -86,16 +86,25 @@ export function canonicalSlotTaskName(slot, modelOrExecutor = 'default') {
   return `${prefix}_${sanitizeSlotTag(modelOrExecutor)}`;
 }
 
+// Gateway agent_type selects the provider. Its functional duty comes from
+// the stable task name (or an explicit slot in the owned registry).
+export function gatewaySelectorForRole(role) {
+  if (role === 'native_deepseek') return 'deepseek';
+  return typeof role === 'string' ? /^native_api_([a-f0-9]{24})$/.exec(role)?.[1] : undefined;
+}
+
 export function inferSlot({ explicitSlot = null, agentRole = null, model = null, taskName = null } = {}) {
   if (explicitSlot && VALID_SLOTS.has(explicitSlot)) return explicitSlot;
   const role = String(agentRole || '').toLowerCase();
   const name = String(taskName || '').toLowerCase();
   const mdl = String(model || '').toLowerCase();
-  if (name.endsWith('_computer_use')) return 'computer-use';
-  if (!role && /^workstream_[a-z0-9_]+_explorer$/.test(name)) return 'explorer';
+  if (name.endsWith('_computer_use') || role === 'router_computer_use' || role === 'computer-use'
+      || /(?:^|\/)pool_cu(?:_|$)/.test(name)) return 'computer-use';
+  if ((!role || gatewaySelectorForRole(role)) && /^workstream_[a-z0-9_]+_explorer$/.test(name)) return 'explorer';
   if (role === 'explorer' || role === 'reviewer' || role === 'router_explorer' || role === 'router_reviewer' || name.includes('pool_explorer')) return 'explorer';
-  if (role === 'router_computer_use' || role === 'computer-use' || name.includes('pool_cu') || mdl.includes('terra')) return 'computer-use';
-  if (role === 'worker' || role === 'tester' || role === 'router_worker' || role === 'router_tester' || name.includes('pool_worker')) return 'worker';
+  if (ROLE_LANES.worker.has(role) || name.endsWith('_worker') || name.includes('pool_worker')) return 'worker';
+  // Legacy desktop registrations may have neither a slot nor a stable name.
+  if (mdl.includes('terra')) return 'computer-use';
   return 'worker';
 }
 
@@ -557,9 +566,11 @@ export async function resolveSlotAllocation({
   // Keep affinity even if a tracked child is no longer eligible for automatic reuse.
   const [existing] = rankReuseCandidates(sameWorkstream);
   if (!existing) {
-    const compatibleLane = candidates.filter(entry => entry.slot_explicit === true
-      && (!entry.role || registeredRoleMatches(entry.role, requestedRole, normalizedSlot)));
-    const busyOtherWorkstream = compatibleLane.find(entry => entry.busy);
+    // A provider change can preclude reuse but cannot vacate an occupied slot.
+    const occupiedLane = candidates.filter(entry => entry.slot_explicit === true);
+    const compatibleLane = occupiedLane.filter(entry =>
+      !entry.role || registeredRoleMatches(entry.role, requestedRole, normalizedSlot));
+    const busyOtherWorkstream = occupiedLane.find(entry => entry.busy);
     if (busyOtherWorkstream) {
       return {...base, action: 'wait_existing_child', existing_child_thread_id: busyOtherWorkstream.child_thread_id,
         existing_agent_path: busyOtherWorkstream.agent_path, existing_model: busyOtherWorkstream.model,
@@ -589,9 +600,9 @@ export async function resolveSlotAllocation({
         reason: reusable.cache_hot ? 'chat_pool_hot_slot_available' : 'chat_pool_warm_slot_available',
       };
     }
-    const incompatibleExisting = compatibleLane.find(entry => !entry.authority_fenced
+    const incompatibleExisting = occupiedLane.find(entry => !entry.authority_fenced
       && !entry.reopen_authority_revoked
-      && !['error', 'failed', 'closed', 'context_exhausted'].includes(entry.status)
+      && !TERMINAL_BAD_STATUSES.has(entry.status)
       && entry.model && entry.executor
       && model && executor
       && !matchesExecutorAndModel(entry, {executor, model, profileId}));
@@ -604,8 +615,17 @@ export async function resolveSlotAllocation({
         cross_workstream_reuse: true,
         reason: 'chat_pool_model_mismatch_no_inplace_switch'};
     }
-    const uncertain = compatibleLane.find(entry => ['host_turn_unconfirmed','host_identity_unconfirmed'].includes(entry.retire_reason));
-    if (uncertain) return {...base, action:'report_existing_child_unconfirmed', reason:uncertain.retire_reason,
+    // A partial legacy record cannot displace a known binding or justify a new child.
+    const unknownBinding = occupiedLane.find(entry => !entry.authority_fenced && !entry.reopen_authority_revoked
+      && !TERMINAL_BAD_STATUSES.has(entry.status) && (!model || !executor || !entry.model || !entry.executor || !entry.task_nonce));
+    if (unknownBinding) {
+      return {...base, action:'report_existing_child_unconfirmed',
+        reason:unknownBinding.task_nonce ? 'executor_identity_unconfirmed' : 'task_nonce_unconfirmed',
+        existing_child_thread_id:unknownBinding.child_thread_id, existing_agent_path:unknownBinding.agent_path,
+        reuse_workstream:unknownBinding.task_name, requires_host_confirmation:true};
+    }
+    const uncertain = occupiedLane.find(entry => !TERMINAL_BAD_STATUSES.has(entry.status));
+    if (uncertain) return {...base, action:'report_existing_child_unconfirmed', reason:uncertain.retire_reason || 'role_or_status_unconfirmed',
       existing_child_thread_id:uncertain.child_thread_id, existing_agent_path:uncertain.agent_path,
       requires_host_confirmation:true, ...turnFields(uncertain)};
     const historical = pool.entries.find(entry => entry.source === 'sqlite' && entry.slot === normalizedSlot

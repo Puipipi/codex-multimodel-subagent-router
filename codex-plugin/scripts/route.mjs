@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { effectiveRouterEnabled, loadRouterSettings, validateRouterSettings } from './native-api-settings.mjs';
-import { readNativeModelOptions } from './native-model-catalog.mjs';
+import { readNativeModelOptions, resolveLunaModel } from './native-model-catalog.mjs';
 import { resolveCurrentMainModel, trustedCurrentThreadId } from './native-current-model.mjs';
 import { readUpgradeGuardStatus } from './native-upgrade-status.mjs';
 
@@ -152,7 +152,7 @@ export async function decideRoute({
   explicitMainModel, currentModelThreadId, guardStatus,
   resetSession = false, sessionId, stateDir, poolStateDir, includeSqlite = true, routerSettings, settingsPath,
   readNativeModels = readNativeModelOptions, currentModelResolver = resolveCurrentMainModel,
-  readGuardStatus = readUpgradeGuardStatus,
+  readGuardStatus = readUpgradeGuardStatus, resolveLunaForSpawn = false,
 } = {}) {
   if (typeof at === 'string' && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(at)) {
     throw new Error('--at must be a complete ISO timestamp with Z or an explicit UTC offset');
@@ -269,6 +269,12 @@ export async function decideRoute({
       ...(resolved.executor === 'same' ? {model: currentModel.model} : {}),
       ...(resolved.executor === 'native' ? {model: resolved.model} : {}),
     };
+  // A price/schedule query stays catalog-free. A concrete lane cannot treat
+  // a missing model as either a wildcard or proof that the lane is empty.
+  if (resolved.executor === 'luna' && (slot !== undefined || resolveLunaForSpawn)) {
+    const catalog = await readNativeModels();
+    nativeSpawn.model = resolveLunaModel(trustedMainModel || explicitMainModel, catalog.map(item => item.value));
+  }
   let slotAllocation;
   if (slot !== undefined) {
     const { resolveSlotAllocation } = await import('./native-slot-pool.mjs');
