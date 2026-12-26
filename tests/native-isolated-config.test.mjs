@@ -15,7 +15,7 @@ const throws = (fn, pattern, message) => { assert.throws(fn, pattern, message); 
 
 const opts = {
   baseUrl: "http://127.0.0.1:1234/v1",
-  agentConfigPath: "C:\\Users\\23825\\.codex\\agents\\native_deepseek.toml",
+  agentConfigPath: "C:\\Users\\example-user\\.codex\\agents\\native_deepseek.toml",
 };
 equal(rootRoutesThroughIsolatedProvider('model = "gpt-6.1-sol"\nmodel_provider = "deepseek-native"\n', opts), true, "root provider selection is recognized as depending on the isolated provider");
 equal(rootRoutesThroughIsolatedProvider(`openai_base_url = "${opts.baseUrl}"\n`, opts), true, "root base URL is recognized as depending on the private gateway");
@@ -52,7 +52,7 @@ ok(first.includes("request_max_retries = 0"), "isolated provider disables reques
 ok(first.includes("stream_max_retries = 0"), "isolated provider disables stream retries");
 ok(first.includes("remote_compaction = \"unsupported\""), "provider disables remote compaction");
 ok(first.includes("[agents.native_deepseek]"), "child agent config path is registered");
-ok(first.includes('config_file = "C:\\\\Users\\\\23825\\\\.codex\\\\agents\\\\native_deepseek.toml"'), "Windows path is TOML-escaped");
+ok(first.includes('config_file = "C:\\\\Users\\\\example-user\\\\.codex\\\\agents\\\\native_deepseek.toml"'), "Windows path is TOML-escaped");
 equal(composeIsolatedConfig(first, opts), first, "reapplying config is idempotent");
 
 const multiline = [
