@@ -5,14 +5,14 @@ import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createInstalledPluginMcp} from './plugin-mcp.mjs';
-import {handleHook} from './route-hook.mjs';
+import {createPromptRunner} from './prompt-runner.mjs';
 
 const router = 'codex-multimodel-subagent-router';
 const maxBodyBytes = 1024 * 1024;
 
 // The host invokes this hook directly. Do not advertise a fourth model tool.
 // Never forward a prompt, path to a config, tool arguments or an override.
-async function promptHook(msg) {
+async function promptHook(msg, prompts) {
   const args = msg.params.arguments;
   const thread = msg.params._meta?.threadId;
   if (typeof thread !== 'string' || !thread.trim() || args?.session_id !== thread
@@ -20,10 +20,10 @@ async function promptHook(msg) {
       || !args.turn_id || typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd)) {
     return {jsonrpc:'2.0',id:msg.id,error:{code:-32602,message:'Unconfirmed router hook context'}};
   }
-  const {output} = await handleHook({input:{
+  const output = await prompts.run({
     hook_event_name:'UserPromptSubmit', session_id:thread, turn_id:args.turn_id,
     cwd:args.cwd, model:args.model, agent_id:args.agent_id, agent_type:args.agent_type,
-  },overrideSessionId:thread});
+  });
   return {jsonrpc:'2.0',id:msg.id,result:{structuredContent:output ?? {},
     content:[{type:'text',text:JSON.stringify(output ?? {})}]}};
 }
@@ -73,6 +73,7 @@ export async function startSettingsHttp(config, mcp = createInstalledPluginMcp()
   const {port, authorization} = readTransportConfig(config);
   const expected = Buffer.from(authorization);
   const host = '127.0.0.1:' + port;
+  const prompts = createPromptRunner();
   const server = http.createServer({requestTimeout: 30_000, headersTimeout: 15_000}, async (req, res) => {
     try {
       if (req.headersDistinct.host?.length !== 1 || req.headers.host !== host
@@ -99,12 +100,13 @@ export async function startSettingsHttp(config, mcp = createInstalledPluginMcp()
       }
       if (!Object.hasOwn(msg, 'id')) return reply(res, 202);
       const result = msg.method === 'tools/call' && msg.params?.name === 'router_prompt_hook'
-        ? await promptHook(msg) : await mcp.handle(msg);
+        ? await promptHook(msg, prompts) : await mcp.handle(msg);
       return result ? reply(res, 200, result) : rpcError(res, 400, -32600, 'Invalid notification');
     } catch {
       if (!res.headersSent && !res.destroyed) rpcError(res, 500, -32603, 'Internal error');
     }
   });
+  server.once('close', () => { void prompts.close(); });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen({host: '127.0.0.1', port, exclusive: true}, resolve);

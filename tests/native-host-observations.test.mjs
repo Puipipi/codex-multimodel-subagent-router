@@ -132,7 +132,21 @@ try {
   assert.equal((await roster(cli)).completed_turns,30,'host observation survives sandbox SQLite denial');
   assert.equal((await roster(cli)).turn_source,'host_snapshot');
   assert.ok(!JSON.stringify(await roster(cli)).includes('stable-test-nonce'));
+  const change = opts=>resolveSlotAllocation({...opts,slot:'explorer',model:'gpt-6-luna',
+    executor:'native',workstream:taskName,continueOriginal:childThreadId});
+  const suggested = await change(cli);
+  assert.equal(suggested.action,'followup_task');
+  assert.equal(suggested.turn_source,'host_snapshot');
+  assert.equal(suggested.requires_host_confirmation,true);
+  assert.equal(suggested.binding_key,(await change(host)).binding_key);
+  const newer = db.prepare("INSERT INTO threads VALUES (?,?,?,?,?,0,?,?,205,103,?,NULL)");
+  for(let i=0;i<100;i++) newer.run('newer-'+i,model,'openai',root,
+    JSON.stringify({subagent:{thread_spawn:{parent_thread_id:parentThreadId}}}),'/root/newer_'+i,'worker',null);
+  assert.equal((await change(host)).binding_key,suggested.binding_key);
+  db.exec("DELETE FROM threads WHERE id LIKE 'newer-%'");
   db.exec("UPDATE thread_spawn_edges SET status='closed'");
+  assert.equal((await change(host)).original_binding_option,undefined);
+  assert.notEqual((await change(host)).action,'followup_task');
   assert.equal((await slot(ultra)).reason,'host_identity_unconfirmed');
   assert.equal((await roster(host)).turn_source,'registry','a closed relationship cannot verify a host observation');
   assert.equal((await slot(host)).reason,'host_identity_unconfirmed');

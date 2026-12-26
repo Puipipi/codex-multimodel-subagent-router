@@ -819,6 +819,15 @@ export class NativeWriterLease {
     });
   }
 
+  async confirmsWriter(parent, entry) {
+    if (entry.status !== "running" || !Number.isSafeInteger(entry.writer_registration)) return false;
+    const paths = await this._paths(entry.workspace);
+    const lease = await readJson(paths.lease);
+    return lease?.version === 2 && lease.state === "active" && lease.workspace === paths.canonical
+      && lease.owner === hashThread(parentId(parent)) && lease.registration === entry.writer_registration
+      && lease.child_thread_id === entry.child_thread_id && lease.task_nonce === entry.task_nonce;
+  }
+
   async get(workspace) {
     const paths = await this._paths(workspace);
     const value = await readJson(paths.lease);

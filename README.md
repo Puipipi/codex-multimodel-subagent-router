@@ -1,6 +1,6 @@
 # Codex Multimodel Subagent Router
 
-**Codex 主控 · 多模型峰谷子代理** keeps the current conversation and main model while selecting a native or explicitly configured API child. The active plugin, marketplace, MCP server and standalone skill use `codex-multimodel-subagent-router` (0.13.22).
+**Codex 主控 · 多模型峰谷子代理** keeps the current conversation and main model while selecting a native or explicitly configured API child. The active plugin, marketplace, MCP server and standalone skill use `codex-multimodel-subagent-router` (0.13.23).
 
 Use `$codex-multimodel-subagent-router`. Ordinary Q&A stays with the lead. File search, edits, debugging and verification follow the configured route; the lead reviews the actual diff and evidence. Manual choice, sticky chat selection, fixed/scheduled routing and exact native models keep their existing semantics. A blocked executor is reported; no silent backend substitution occurs.
 
@@ -18,7 +18,7 @@ Old 0.10/0.11 installation, authorization, fault and acceptance records remain i
 
 Install the standalone skill at `~/.codex/skills/codex-multimodel-subagent-router`, keeping scripts and references together. Exclude `codex-plugin/` from canonical skill deployment to avoid duplicate discovery. The optional plugin has no `skills/` directory or manifest `skills` entry; marketplace source is its generated `codex-plugin/` projection.
 
-Download the current [ZIP](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/codex-multimodel-subagent-router.zip) and [SHA256SUMS.txt](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/SHA256SUMS.txt), verify the hash and extract the ZIP to a persistent directory. Use the extracted root containing `.agents/plugins/marketplace.json`; its plugin source is `./codex-plugin`. Both manifests must show `codex-multimodel-subagent-router` version `0.13.22`.
+Download the current [ZIP](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/codex-multimodel-subagent-router.zip) and [SHA256SUMS.txt](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/SHA256SUMS.txt), verify the hash and extract the ZIP to a persistent directory. Use the extracted root containing `.agents/plugins/marketplace.json`; its plugin source is `./codex-plugin`. Both manifests must show `codex-multimodel-subagent-router` version `0.13.23`.
 
 **Fresh installation only** (no enabled `sol-luna-deepseek-router@sol-luna`):
 
@@ -29,7 +29,7 @@ codex plugin add codex-multimodel-subagent-router@codex-multimodel-subagent-rout
 
 **Upgrading from 0.12.8 / the old identity:** use the [identity migration and rollback guide](docs/identity-migration.md) before running `plugin add`. The fresh-install commands do not disable an existing old plugin. The guide disables old first, installs new and switches the unique skill; old cache/scripts remain.
 
-**Updating an already renamed installation:** keep its registered extraction path, replace the extracted files with the verified new ZIP, then run `codex plugin add codex-multimodel-subagent-router@codex-multimodel-subagent-router`. If using a different extraction path, first run `codex plugin marketplace remove codex-multimodel-subagent-router`, then the two fresh-install commands above with the new root. Official 0.169 isolated checks confirmed marketplace removal retains plugin cache and leaves the old identity disabled. Do not run `plugin remove` or re-add the old identity. Check `codex plugin list --json`: new identity must be enabled at 0.13.22, old identity absent or disabled. Review new hooks through the official `/hooks` path; trust is never automatic.
+**Updating an already renamed installation:** keep its registered extraction path, replace the extracted files with the verified new ZIP, then run `codex plugin add codex-multimodel-subagent-router@codex-multimodel-subagent-router`. If using a different extraction path, first run `codex plugin marketplace remove codex-multimodel-subagent-router`, then the two fresh-install commands above with the new root. Official 0.169 isolated checks confirmed marketplace removal retains plugin cache and leaves the old identity disabled. Do not run `plugin remove` or re-add the old identity. Check `codex plugin list --json`: new identity must be enabled at 0.13.23, old identity absent or disabled. Review new hooks through the official `/hooks` path; trust is never automatic.
 
 Existing old-identity installations must use the [identity migration and rollback guide](docs/identity-migration.md). Never install two enabled routing plugins or discover two canonical skills. The old skill directory keeps its scripts for in-flight absolute references; only its SKILL discovery entry is disabled. Old cache is retained.
 

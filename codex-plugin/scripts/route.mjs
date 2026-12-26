@@ -149,7 +149,7 @@ async function writeOverride(sessionId, executor, stateDir) {
 
 export async function decideRoute({
   at = new Date(), taskKind = 'generic', taskText, cacheState = null, slot, workspace, workstream, executor, setSessionExecutor, mainModel, trustedMainModel = mainModel,
-  explicitMainModel, currentModelThreadId, guardStatus, reasoningEffort, preferredEffort,
+  explicitMainModel, currentModelThreadId, guardStatus, reasoningEffort, preferredEffort, continueOriginal,
   resetSession = false, sessionId, stateDir, poolStateDir, includeSqlite = true, routerSettings, settingsPath,
   readNativeModels = readNativeModelOptions, currentModelResolver = resolveCurrentMainModel,
   readGuardStatus = readUpgradeGuardStatus, resolveLunaForSpawn = false,
@@ -162,6 +162,12 @@ export async function decideRoute({
   const settings = routerSettings === undefined
     ? await loadRouterSettings(settingsPath)
     : validateRouterSettings(routerSettings);
+  if (continueOriginal !== undefined && (!settings.enabled || !['worker','explorer'].includes(slot)
+      || !workspace || !workstream || taskKind !== 'generic' || executor !== undefined
+      || resetSession || setSessionExecutor !== undefined || typeof continueOriginal !== 'string'
+      || !continueOriginal.trim())) {
+    throw new Error('--continue-original requires an enabled native worker or explorer, workspace and workstream without an executor override');
+  }
   if (settings.enabled === false) {
     return {
       phase: 'disabled',
@@ -233,6 +239,9 @@ export async function decideRoute({
     }
   }
   const resolved = resolveSelector(selector, settings);
+  if (continueOriginal !== undefined && !['same','luna','native'].includes(resolved.executor)) {
+    throw new Error('--continue-original cannot override a provider or profile');
+  }
   if (taskKind === 'computer-use' && !['native', 'luna', 'same'].includes(resolved.executor)) {
     throw new Error('Computer-use task requires a native Codex executor; selected API/DeepSeek executor is unavailable for computer use');
   }
@@ -243,8 +252,9 @@ export async function decideRoute({
         reason: 'API child delegation is disabled by the compatibility guard; native models remain available'};
     }
   }
+  let catalog;
   if (resolved.executor === 'native') {
-    const catalog = await readNativeModels();
+    catalog = await readNativeModels();
     if (!catalog.some(model => model?.value === resolved.model)) {
       throw new Error(`Selected native model is not present in the current Codex catalog: ${resolved.model}`);
     }
@@ -272,7 +282,7 @@ export async function decideRoute({
   // A price/schedule query stays catalog-free. A concrete lane cannot treat
   // a missing model as either a wildcard or proof that the lane is empty.
   if (resolved.executor === 'luna' && (slot !== undefined || resolveLunaForSpawn)) {
-    const catalog = await readNativeModels();
+    catalog = await readNativeModels();
     nativeSpawn.model = resolveLunaModel(trustedMainModel || explicitMainModel, catalog.map(item => item.value));
   }
   if (reasoningEffort != null && preferredEffort != null) throw new Error('Choose either required or preferred effort');
@@ -293,6 +303,7 @@ export async function decideRoute({
       projectWorkspaces: settings.projectWorkspaces,
       workstream,
       slot,
+      continueOriginal,
       executor: resolved.executor,
       model: nativeSpawn.model || nativeSpawn.resolved_model || null,
       reasoningEffort,
@@ -302,6 +313,20 @@ export async function decideRoute({
       now: instant,
       includeSqlite,
     });
+  }
+  if (continueOriginal !== undefined) {
+    if (slotAllocation?.reason !== 'explicit_original_binding' || slotAllocation.reuse_child_thread_id !== continueOriginal) {
+      throw new Error('Original child not confirmed for this request. Recheck the host, role, model and latest turn. Do not spawn a replacement.');
+    }
+    catalog ??= await readNativeModels();
+    if (!catalog.some(m=>m.value === slotAllocation.model)) {
+      throw new Error('Original model unavailable in the current native catalog. Do not substitute another model.');
+    }
+    const prefix = reasoningEffort != null ? '[required-effort='+nativeSpawn.reasoning_effort+'] ' : '';
+    return {...result, source:'explicit_original_binding', executor:'native', native_spawn:null,
+      reason:'Keep the original child and model for this follow-up only. No model switch was performed.',
+      required_message_prefix:prefix+'[original-binding='+slotAllocation.binding_key+'] ',
+      slot_allocation:slotAllocation};
   }
   // Experimental advisory-only delegation hint (only emitted when --task-text is explicitly supplied).
   let delegation;
@@ -322,7 +347,7 @@ export async function decideRoute({
 }
 
 function usage() {
-  return `Usage: node scripts/route.mjs [options]\n\nOptions:\n  --task-kind KIND                generic (default) or computer-use\n  --task-text TEXT                Optional task description for narrow/specialist delegation hints\n  --slot SLOT                     Optional persistent pool slot: worker, explorer, or computer-use\n  --workspace PATH                Absolute workspace path for slot pool matching\n  --roster                        List workstreams for the current parent and absolute --workspace\n  --host-turn-stdin               Compare one direct host result with --roster (advisory only)\n  --workstream ID                 Stable workstream_<id>, also used as the child task name\n  --preferred-effort LEVEL         AI preference for a new child, reuse keeps its original setting\n  --reasoning-effort LEVEL         Require an exact native child effort for this request\n  --at ISO_DATE                    Evaluate a test or supplied instant\n  --executor SELECTOR             One-task override: luna, deepseek, same, native:<slug>, profile ID, or alias\n  --main-model MODEL               Explicit fallback; live chat metadata takes precedence\n  --session ID                     Chat-specific state key (not a prompt or secret)\n  --set-session-executor SELECTOR  luna, deepseek, same, native:<slug>, profile ID/alias, or auto\n  --settings PATH                  Router settings JSON (default: plugin LocalAppData path)\n  --reset-session                  Clear this chat's sticky override\n  --state-dir PATH                 State root (tests only; default is per-user LocalAppData)\n  --json                           Print one JSON result\n`;
+  return `Usage: node scripts/route.mjs [options]\n\nOptions:\n  --task-kind KIND                generic (default) or computer-use\n  --task-text TEXT                Optional task description for narrow/specialist delegation hints\n  --slot SLOT                     Optional persistent pool slot: worker, explorer, or computer-use\n  --workspace PATH                Absolute workspace path for slot pool matching\n  --roster                        List workstreams for the current parent and absolute --workspace\n  --host-turn-stdin               Compare one direct host result with --roster (advisory only)\n  --workstream ID                 Stable workstream_<id>, also used as the child task name\n  --continue-original CHILD_ID    Explicitly retain the original native child and model for this follow-up only\n  --preferred-effort LEVEL         AI preference for a new child, reuse keeps its original setting\n  --reasoning-effort LEVEL         Require an exact native child effort for this request\n  --at ISO_DATE                    Evaluate a test or supplied instant\n  --executor SELECTOR             One-task override: luna, deepseek, same, native:<slug>, profile ID, or alias\n  --main-model MODEL               Explicit fallback; live chat metadata takes precedence\n  --session ID                     Chat-specific state key (not a prompt or secret)\n  --set-session-executor SELECTOR  luna, deepseek, same, native:<slug>, profile ID/alias, or auto\n  --settings PATH                  Router settings JSON (default: plugin LocalAppData path)\n  --reset-session                  Clear this chat's sticky override\n  --state-dir PATH                 State root (tests only; default is per-user LocalAppData)\n  --json                           Print one JSON result\n`;
 }
 
 async function main(argv) {
@@ -339,6 +364,7 @@ async function main(argv) {
     const fields = {
       '--reasoning-effort': 'reasoningEffort',
       '--preferred-effort': 'preferredEffort',
+      '--continue-original': 'continueOriginal',
       '--at': 'at', '--task-kind': 'taskKind', '--task-text': 'taskText', '--slot': 'slot', '--workspace': 'workspace', '--workstream': 'workstream', '--executor': 'executor', '--main-model': 'explicitMainModel',
       '--session': 'sessionId', '--set-session-executor': 'setSessionExecutor',
       '--state-dir': 'stateDir', '--settings': 'settingsPath',

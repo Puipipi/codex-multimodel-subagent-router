@@ -29,7 +29,7 @@ function httpHooks(raw) {
     .map(key=>[key,'${'+key+'}']));
   // Dispatch gates must work even if the shared HTTP service is unavailable.
   spec.hooks.UserPromptSubmit = [{hooks:[{
-    type:'mcp_tool',server:ROUTER_ID,tool:'router_prompt_hook',input,timeout:5,additionalContextLimit:2000,
+    type:'mcp_tool',server:ROUTER_ID,tool:'router_prompt_hook',input,timeout:10,additionalContextLimit:2000,
   }]}];
   return json(spec);
 }

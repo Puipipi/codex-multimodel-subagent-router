@@ -133,7 +133,7 @@ export function buildNotification(route, at) {
 }
 
 export function buildDelegationReminder() {
-  return '小型常规工作优先由主会话完成；只在并行确有价值且执行器已选定时才考虑派发。需要派发时运行 node scripts/route.mjs --json（用当前已安装 Skill 的固定入口 ~/.codex/skills/codex-multimodel-subagent-router/scripts/route.mjs；Windows 用 USERPROFILE 下的该目录，勿沿用历史版本缓存绝对路径），并按 native_spawn 的精确执行器参数操作。职能角色与执行器分开：worker 负责修改/构建/测试，explorer 负责只读搜索/审阅；computer-use 只用于实际桌面/浏览器操作，先运行 route --task-kind computer-use 并遵守 computer-use skill。AI 自选强度只作偏好，续用原代理，不为此换人或询问。唯有用户明确指定子代理强度时用 --reasoning-effort，派发和续派的 message 以返回的 required_message_prefix 开头。强度不符或未核实就报告。用 --slot 选择职能槽位，模型/provider/agent_type 仍按路由结果，不把 worker/explorer 当作模型。使用按项目和职责固定的 task_name workstream_<project>_<role>。开发版本、分支、目录和子任务变化只写在任务消息里。同一父会话和项目应续派给原职责代理，保留其 target 和登记；更换目录时核对项目映射和本轮权限。模型切换不会改变已有 child；Codex followup_task 只接受目标和消息，不能原地换模型。同 workstream 路由模型不一致时不要 spawn 替代者，先报告并让主会话明确选择。notLoaded 不代表已关闭。核对宿主最后一轮已结束、模型与权限一致后，对原目标续派一次；失败保留原始报错，不自动补建。多方协作使用 router_swarm_board，写入带唯一 request_id。仅遇 Transport closed 时以同一会话执行固定入口 scripts/board-recovery.mjs，标准输入传看板 JSON，先读后核对原回执。按原登记人分配范围、禁区和验收条件。原 worker 提交证据，独立 explorer 或主会话验收，返工回原人。无事等待，不轮询。问答、用户关闭/待命优先；child 不递归。';
+  return '小型常规工作优先由主会话完成；只在并行确有价值且执行器已选定时才考虑派发。需要派发时运行 node scripts/route.mjs --json（用当前已安装 Skill 的固定入口 ~/.codex/skills/codex-multimodel-subagent-router/scripts/route.mjs；Windows 用 USERPROFILE 下的该目录，勿沿用历史版本缓存绝对路径），并按 native_spawn 的精确执行器参数操作。职能角色与执行器分开：worker 负责修改/构建/测试，explorer 负责只读搜索/审阅；computer-use 只用于实际桌面/浏览器操作，先运行 route --task-kind computer-use 并遵守 computer-use skill。AI 自选强度只作偏好，续用原代理，不为此换人或询问。唯有用户明确指定子代理强度时用 --reasoning-effort，派发和续派的 message 以返回的 required_message_prefix 开头。强度不符或未核实就报告。用 --slot 选择职能槽位，模型/provider/agent_type 仍按路由结果，不把 worker/explorer 当作模型。使用按项目和职责固定的 task_name workstream_<project>_<role>。开发版本、分支、目录和子任务变化只写在任务消息里。同一父会话和项目应续派给原职责代理，保留其 target 和登记；更换目录时核对项目映射和本轮权限。模型切换不会改变已有 child；Codex followup_task 只接受目标和消息，不能原地换模型。同 workstream 路由模型不一致时不要 spawn 替代者，先报告并让主会话明确选择。若用户未硬性指定新模型且返回 original_binding_option，主会话优先用原参数追加 --continue-original <child ID>，保留原模型并按 required_message_prefix 续派。notLoaded 不代表已关闭。核对宿主最后一轮已结束、模型与权限一致后，对原目标续派一次；失败保留原始报错，不自动补建。多方协作使用 router_swarm_board，写入带唯一 request_id。仅遇 Transport closed 时以同一会话执行固定入口 scripts/board-recovery.mjs，标准输入传看板 JSON，先读后核对原回执。按原登记人分配范围、禁区和验收条件。原 worker 提交证据，独立 explorer 或主会话验收，返工回原人。无事等待，不轮询。问答、用户关闭/待命优先；child 不递归。';
 }
 
 /**
@@ -254,9 +254,12 @@ export async function handleHook({
   guardStatus,
   poolStateDir,
   includeSqlite = true,
+  promptDeadline = Infinity,
 } = {}) {
   const event = input?.hook_event_name;
   if (!SUPPORTED_EVENTS.has(event)) return { output: null, reason: 'unsupported_event' };
+  const expired = () => event === 'UserPromptSubmit' && Date.now() >= promptDeadline;
+  if (expired()) return {output:null,reason:'prompt_deadline'};
   const tool = event === 'PreToolUse' ? delegationTool(input?.tool_name) : undefined;
   if (event === 'PreToolUse' && !tool) return { output: null, reason: 'unrelated_tool' };
   const sessionId = typeof input?.session_id === 'string' ? input.session_id.trim() : '';
@@ -344,7 +347,12 @@ export async function handleHook({
   if (required && checkSpawn && (gatewaySelector || poolMod.normalizeReasoningEffort(toolInput.reasoning_effort) !== required)) {
     return denySpawn('invalid_effort_contract','创建参数与用户要求的推理强度不符，不能自动降级或覆盖网关配置。');
   }
-  if (required && nativeSnapshotChecked) {
+  const afterEffort = required ? handoff.slice(required.length + '[required-effort=]'.length).trimStart() : handoff;
+  const binding = /^\[original-binding=([a-f0-9]{64})\](?:\s|$)/.exec(afterEffort)?.[1];
+  const bindingDenied = () => denySpawn('original_binding_unconfirmed',
+    '原模型续派未通过实时核对。请确认原代理、最近轮次、模型目录和写租约，保留原登记，不要补建。');
+  if (/^\[original-binding/i.test(afterEffort) && (!binding || !nativeSnapshotChecked)) return bindingDenied();
+  if ((required || binding) && nativeSnapshotChecked) {
     // A direct follow-up can carry the explicit contract even without a prior
     // spawn. Require a single live binding for this parent and project.
     const mod = await loadSlotPoolModule();
@@ -353,8 +361,19 @@ export async function handleHook({
     const target = toolInput.target.trim().replace(/^\/root\//,'');
     const matches = pool?.entries.filter(e=>e.source !== 'sqlite' && (e.task_name === target || e.child_thread_id === target));
     const entry = matches?.length === 1 && matches[0];
+    if (binding) {
+      if (!entry || mod.originalBindingKey(entry,parent,{dispatch:true}) !== binding
+          || pool.entries.some(other=>other !== entry && (other.task_name === entry.task_name ||
+            (other.slot === entry.slot && other.busy)))) return bindingDenied();
+      try {
+        const {readNativeModelOptions} = await import('./native-model-catalog.mjs');
+        if (!(await readNativeModelOptions()).some(m=>m.value === entry.model)) return bindingDenied();
+        if (entry.slot === 'worker' && !await new nativeStateModule.NativeWriterLease({stateDir:poolStateDir})
+          .confirmsWriter(parent,entry)) return bindingDenied();
+      } catch { return bindingDenied(); }
+    }
     const actual = entry && !entry.retire_reason && entry.turn_source !== 'host_snapshot' && entry.reasoning_effort;
-    if (!actual || actual !== required) {
+    if (required && (!actual || actual !== required)) {
       if (turnKey && entry) await rememberEffortConflict(directory,parent,turnKey,{
         existing_child_thread_id:entry.child_thread_id,reuse_workstream:entry.task_name,
       }).catch(()=>{});
@@ -395,6 +414,7 @@ export async function handleHook({
       routerSettings: settings,
     });
   } catch (error) {
+    if (binding) return bindingDenied();
     if (!checkSpawn) throw error;
     // The catalog may be missing or malformed. Do not echo its contents or
     // infer that an occupied lane is empty when model selection fails.
@@ -402,6 +422,7 @@ export async function handleHook({
   }
 
   // A provider guard disables gateway selection, not native ownership checks.
+  if (binding && !['same','native','luna'].includes(route.executor)) return bindingDenied();
   let newChildBudgetAction = null;
   let budgetReservation = null;
   if (checkSpawn) {
@@ -480,7 +501,8 @@ export async function handleHook({
       if (alloc?.action === 'report_model_switch_unavailable') {
         const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
         const lane = alloc.cross_workstream_reuse ? `原 workstream ${alloc.reuse_workstream}` : `workstream ${toolInput.task_name}`;
-        const msg = `[codex-multimodel-subagent-router] 已阻止创建替代子代理。${lane} 已绑定 ${requestedSlot} 子代理 ${target}（${alloc.existing_model || '模型未知'}），当前路由选择 ${requestedModel || route.executor}。Codex followup_task 只接受目标和消息，不支持原地换模型。请由主会话明确选择继续原绑定或另开独立工作线；不要自动替换，也不要把新模型任务发给旧绑定。`;
+        const msg = `[codex-multimodel-subagent-router] 已阻止创建替代子代理。${lane} 已绑定 ${requestedSlot} 子代理 ${target}（${alloc.existing_model || '模型未知'}），当前路由选择 ${requestedModel || route.executor}。Codex followup_task 只接受目标和消息，不支持原地换模型。请由主会话明确选择继续原绑定或自行完成；不要自动替换，也不要把新模型任务发给旧绑定。`
+          + (alloc.original_binding_option ? ` 若用户未指定必须换模型，复查原路由时追加 --continue-original ${alloc.existing_child_thread_id}，按返回前缀核验并续派。` : '');
         return {
           output: {
             hookSpecificOutput: {
@@ -593,6 +615,7 @@ export async function handleHook({
   // Fast path: repeat delegation calls see no turn or route change and should
   // not contend for the write lock at all.
   const fastState = await readState(file);
+  if (expired()) return {output:null,reason:'prompt_deadline'};
   if (!needsNotice(fastState)) return {
     output: null,
     reason: newChildBudgetAction ? 'new_child_budget_admitted' : 'unchanged',
@@ -644,6 +667,7 @@ export async function handleHook({
         }).catch(() => '')
         : '';
       if (poolSummary) parts.push(poolSummary);
+      if (expired()) return {output:null,reason:'prompt_deadline'};
       if (event === 'UserPromptSubmit' && hookWorkspace && poolMod) {
         // Older minimal skill copies may not ship the optional board module.
         const reminder = await import('./swarm-board.mjs').then(({boardReminder}) => boardReminder({
@@ -668,6 +692,7 @@ export async function handleHook({
     // Commit the dedup state before writing stdout. If the process is killed
     // between these steps the chat can miss one notice, but it cannot receive
     // the same notice twice from concurrent hooks.
+    if (expired()) return {output:null,reason:'prompt_deadline'};
     await writeStateAtomic(file, state);
     return {
       output: { hookSpecificOutput: { hookEventName: event, additionalContext } },
@@ -753,6 +778,7 @@ async function main(argv) {
       || (typeof payload.session_id === 'string' ? payload.session_id : '');
     const result = await handleHook({
       input: payload,
+      promptDeadline: Date.now() + 3500,
       now,
       hookStateDir: options.stateDir,
       overrideStateDir: options.overrideStateDir,

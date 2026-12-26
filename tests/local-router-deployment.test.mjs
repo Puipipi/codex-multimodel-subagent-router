@@ -38,6 +38,7 @@ try {
   assert.deepEqual(handler.PreToolUse,portable.PreToolUse);
   assert.deepEqual(handler.SubagentStart,portable.SubagentStart);
   assert.equal(handler.UserPromptSubmit[0].hooks[0].type,'mcp_tool');
+  assert.equal(handler.UserPromptSubmit[0].hooks[0].timeout,10);
   assert.equal((await read(pkg,'.mcp.json')).mcpServers[ROUTER_ID].type,'http');
   await cp(pkg,cache,{recursive:true});
   await cp(path.join(dest,'standalone-skill'),skill,{recursive:true});

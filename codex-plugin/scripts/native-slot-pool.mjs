@@ -121,6 +121,7 @@ export function readSqliteChildren({
   limit = 80,
   checkLegacyPaths = false,
   childThreadId = null,
+  registeredIds = [],
   inventory = {},
 } = {}) {
   if (!parentThreadId || !dbPath || !existsSync(dbPath)) return [];
@@ -164,6 +165,16 @@ export function readSqliteChildren({
        WHERE CASE WHEN json_valid(source) THEN json_extract(source, '$.subagent.thread_spawn.parent_thread_id') END = ?
        ${childThreadId ? 'AND id = ?' : ''} ${archivedClause} ORDER BY updated_at DESC LIMIT ?`,
     ).all(parentThreadId, ...(childThreadId ? [childThreadId] : []), limit);
+    // Recent history can bury an established worker under many short-lived
+    // children. Look up missing registrations by ID, with the same parent filter.
+    if (!childThreadId && rows.length === limit && registeredIds.length) {
+      const recent = new Set(rows.map(row=>row.id));
+      const missing = registeredIds.filter(id=>!recent.has(id));
+      if (missing.length) rows.push(...db.prepare(
+        `SELECT ${selectCols} FROM threads WHERE id IN (SELECT value FROM json_each(?))
+         AND CASE WHEN json_valid(source) THEN json_extract(source, '$.subagent.thread_spawn.parent_thread_id') END = ?
+         ${archivedClause}`).all(JSON.stringify(missing),parentThreadId));
+    }
     inventory.available = true;
     return rows.map((row) => ({
       child_thread_id: String(row.id),
@@ -241,6 +252,7 @@ export function readTurnObservations(rows, dbPath, Database = DatabaseSync) {
       }
       result.set(child.child_thread_id, {
         agent_path: child.agent_path, model: child.model, reasoning_effort: child.reasoning_effort,
+        agent_role:child.agent_role, provider_id:child.provider_id, workspace:child.cwd,
         total: row.total, completed: row.completed,
         interrupted: row.interrupted, last_turn_id: row.turn_id, last_turn_status: row.status,
         turn_evidence:evidence, completed_at:row.completed_at,
@@ -366,6 +378,7 @@ export async function inspectSlotPool({
   const inventory = {};
   const sqliteRows = includeSqlite && parentThreadId
     ? readSqliteChildren({ parentThreadId, env, dbPath, Database, inventory,
+        registeredIds:ownedTasks?.map(t=>t.child_thread_id),
         checkLegacyPaths:ownedTasks?.some(t => typeof t.child_thread_id === 'string' && t.child_thread_id.startsWith('/root/')) })
     : [];
   const observations = includeSqlite && parentThreadId && ownedTasks !== null
@@ -387,6 +400,7 @@ export async function inspectSlotPool({
     merged.set(id, {
       child_thread_id: id,
       task_nonce: task.task_nonce || null,
+      writer_registration:task.writer_registration,
       task_name: task.task_name || legacyPath?.slice(6) || null,
       ...(legacyPath ? {legacy_child_key:legacyPath, requires_identity_reconciliation:true} : {}),
       lane_id: task.lane_id || null,
@@ -477,6 +491,13 @@ export async function inspectSlotPool({
   for (const entry of merged.values()) {
     if (!sameProject(entry.workspace)) continue;
     Object.assign(entry, observedCounts(entry, observations));
+    // Metadata from a shell snapshot can propose a target, never authorize a dispatch.
+    const observation = observations.turns.get(entry.child_thread_id);
+    if (entry.last_turn_id && observation && sameProject(observation.workspace)) {
+      entry.observed_role = observation.agent_role;
+      entry.observed_provider = observation.provider_id;
+      entry.observed_path = observation.agent_path;
+    }
     if (entry.host_workspace && !sameProject(entry.host_workspace)) delete entry.host_workspace;
     if (entry.paginated && entry.turn_source !== 'host_index') entry.host_turn_unconfirmed = true;
     if (entry.turn_source === 'host_snapshot') {
@@ -610,6 +631,24 @@ function rankReuseCandidates(list) {
   });
 }
 
+// A correlation key, not an authorization token. The command hook recomputes
+// it from live evidence after the parent has acquired any necessary writer lease.
+export function originalBindingKey(entry, parent, {dispatch = false} = {}) {
+  if (!entry || !entry.slot_explicit || !['worker','explorer'].includes(entry.slot)
+      || !NATIVE_EXECUTORS.has(entry.executor) || entry.profile_id || !entry.task_nonce
+      || !entry.task_name || !entry.model || !entry.last_turn_id || entry.retire_reason
+      || !['completed','interrupted'].includes(entry.last_turn_status)
+      || entry.observed_provider !== 'openai' || (entry.provider_id && entry.provider_id !== 'openai')
+      || !ROLE_LANES[entry.slot].has(entry.observed_role)
+      || (entry.role && !registeredRoleMatches(entry.role,entry.observed_role,entry.slot))
+      || entry.observed_path !== '/root/' + entry.task_name
+      || !['host_index','host_snapshot'].includes(entry.turn_source)
+      || (dispatch && (entry.source !== 'merged' || entry.turn_source !== 'host_index'))
+      || !(entry.reusable || (dispatch && entry.slot === 'worker' && entry.busy))) return null;
+  return hashThread(JSON.stringify([parent,entry.child_thread_id,entry.task_nonce,entry.workspace,
+    entry.task_name,entry.slot,entry.observed_role,entry.model,entry.last_turn_id]));
+}
+
 export async function resolveSlotAllocation({
   parentThreadId,
   workspace = null,
@@ -623,6 +662,7 @@ export async function resolveSlotAllocation({
   reasoningEffort = rawEffort,
   preferredEffort = null,
   profileId = null,
+  continueOriginal = null,
   stateDir = undefined,
   env = process.env,
   dbPath = currentModelDatabasePath(env),
@@ -684,6 +724,28 @@ export async function resolveSlotAllocation({
       action:actual ? 'report_effort_switch_unavailable' : 'report_existing_child_unconfirmed',
       reason:actual ? 'reasoning_effort_mismatch_no_inplace_switch' : 'reasoning_effort_unconfirmed'};
   }
+  function modelConflict(entry, cross = false) {
+    const conflict = {...base, ...turnFields(entry), requires_host_confirmation:true,
+      action:'report_model_switch_unavailable', existing_child_thread_id:entry.child_thread_id,
+      existing_agent_path:entry.agent_path || entry.observed_path, existing_model:entry.model,
+      reuse_workstream:entry.task_name, ...(cross ? {cross_workstream_reuse:true} : {}),
+      reason:cross ? 'chat_pool_model_mismatch_no_inplace_switch' : 'model_mismatch_no_inplace_switch'};
+    const binding = originalBindingKey(entry,parentThreadId);
+    if (!binding || !key || !NATIVE_EXECUTORS.has(executor) || profileId || model === entry.model
+        || !registeredRoleMatches(entry.observed_role,requestedRole,normalizedSlot)
+        || (effort && (entry.turn_source !== 'host_index' || effort !== entry.reasoning_effort))
+        || pool.entries.some(other => other !== entry && (other.task_name === entry.task_name ||
+          (other.slot === entry.slot && other.busy)))) return conflict;
+    if (continueOriginal !== entry.child_thread_id) {
+      return {...conflict, original_binding_option:{flag:'--continue-original', child_thread_id:entry.child_thread_id,
+        model:entry.model, requires_live_check:true}};
+    }
+    return {...conflict, action:'followup_task',reason:'explicit_original_binding',
+      requested_model:model, model:entry.model, model_changed:false, binding_key:binding,
+      existing_reasoning_effort:entry.reasoning_effort, recommended_task_name:entry.task_name,
+      reuse_child_thread_id:entry.child_thread_id, reuse_agent_path:entry.observed_path,
+      reuse_workspace:entry.workspace, reuse_task_nonce:entry.task_nonce};
+  }
   const sameWorkstream = key ? candidates.filter(entry => entry.task_name === key) : [];
   const busySameWorkstream = sameWorkstream.find(entry => entry.busy);
   if (busySameWorkstream) {
@@ -736,16 +798,7 @@ export async function resolveSlotAllocation({
       && entry.model && entry.executor
       && model && executor
       && !matchesExecutorAndModel(entry, {executor, model, profileId}));
-    if (incompatibleExisting) {
-      return {...base, action: 'report_model_switch_unavailable',
-        ...turnFields(incompatibleExisting), requires_host_confirmation:true,
-        existing_child_thread_id: incompatibleExisting.child_thread_id,
-        existing_agent_path: incompatibleExisting.agent_path,
-        existing_model: incompatibleExisting.model,
-        reuse_workstream: incompatibleExisting.task_name,
-        cross_workstream_reuse: true,
-        reason: 'chat_pool_model_mismatch_no_inplace_switch'};
-    }
+    if (incompatibleExisting) return modelConflict(incompatibleExisting,true);
     // A partial legacy record cannot displace a known binding or justify a new child.
     const unknownBinding = occupiedLane.find(entry => !entry.authority_fenced && !entry.reopen_authority_revoked
       && !TERMINAL_BAD_STATUSES.has(entry.status) && (!model || !executor || !entry.model || !entry.executor || !entry.task_nonce));
@@ -784,7 +837,7 @@ export async function resolveSlotAllocation({
     return {...existingInfo, action: 'report_existing_child_unconfirmed', reason: 'executor_identity_unconfirmed'};
   }
   if (!matchesExecutorAndModel(existing, {executor, model, profileId})) {
-    return {...existingInfo, action: 'report_model_switch_unavailable', reason: 'model_mismatch_no_inplace_switch'};
+    return modelConflict(existing);
   }
   const conflict = effortConflict(existing);
   if (conflict) return conflict;

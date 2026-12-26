@@ -234,9 +234,20 @@ child for the role already exists, even if a new label was sent. Check the
 original registered workspace, host ownership, and the current task's
 permissions before following up. For followup_task, send only the task delta
 to reuse_child_thread_id or reuse_agent_path. For wait_existing_child, wait
-for the original child. For report_model_switch_unavailable, report the host
-limitation and wait for the parent's decision. SQLite-only history remains
-advisory.
+for the original child. When report_model_switch_unavailable includes
+original_binding_option, state the selected and bound models. Unless a specific
+new model is required, the parent should explicitly prefer continuity. Repeat
+the same slot query with --continue-original CHILD_ID. This one-request choice
+must return followup_task and native_spawn=null. It leaves settings unchanged.
+Use the original workspace and nonce, reserve and bind before a worker write,
+and prepend required_message_prefix exactly once to the follow-up. The hook
+checks the current host projection, registration, model catalog and writer
+lease. A shell snapshot alone cannot authorize dispatch. If the host cannot
+confirm the original binding or the new model is mandatory, keep the child
+and handle the task locally or report the constraint. Never spawn a replacement.
+This path cannot change provider, gateway, computer-use model or explicit effort.
+A parent model change, successful resume or compaction does not establish a
+change to a child model. SQLite-only history remains advisory.
 
 Historical token totals, completed runs and idle duration remain diagnostic. A cold child can still be reused after host confirmation. Native Codex
 owns context compaction and the decision whether a child can continue.

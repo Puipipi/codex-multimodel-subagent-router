@@ -10,6 +10,8 @@ import {NativeTasks,NativeWriterLease,fenceChildAuthorities,clearAuthorityFence}
 import {inspectSlotPool,inspectWorkstreamRoster,resolveSlotAllocation,compareHostTurn} from '../scripts/native-slot-pool.mjs';
 import {swarmBoard} from '../scripts/swarm-board.mjs';
 import {createDefaultRouterSettings,saveRouterSettings,loadRouterSettings} from '../scripts/native-api-settings.mjs';
+import {decideRoute} from '../scripts/route.mjs';
+import {handleHook} from '../scripts/route-hook.mjs';
 
 // Anonymized host shapes. No copying production state, transcript text or real IDs.
 const root = mkdtempSync(path.join(os.tmpdir(),'router-paginated-'));
@@ -109,6 +111,73 @@ try {
   assert.equal((await plan(review)).reuse_child_thread_id,review.childThreadId);
   assert.equal((await plan(desktop,desktop.model)).reuse_child_thread_id,desktop.childThreadId);
   assert.equal(read(registry.file),original);
+  // A fixed native selector changed between turns. Retain the exact original
+  // explorer or worker only when the parent explicitly selects its ID.
+  const switched = {...createDefaultRouterSettings(),enabled:true,mode:'fixed',fixedExecutor:'native:gpt-6.3-astra'};
+  const catalogPath = path.join(root,'models_cache.json');
+  const cache = {models:[{slug:model},{slug:'gpt-6.3-astra'}]};
+  save(catalogPath,cache);
+  const choose = (item,extra={})=>decideRoute({routerSettings:switched,poolStateDir:stateDir,
+    currentModelThreadId:item.parentThreadId,slot:item.slot,workspace:item.workspace,
+    workstream:item.taskName,continueOriginal:item.childThreadId,...extra});
+  const dispatch = (item,prefix,extra={})=>handleHook({routerSettings:switched,poolStateDir:stateDir,
+    hookStateDir:path.join(root,'hook'),input:{session_id:item.parentThreadId,cwd:item.workspace,
+      turn_id:randomUUID(),hook_event_name:'PreToolUse',tool_name:'collaboration.followup_task',
+      tool_input:{target:item.agentPath,message:prefix+'Continue the same work.',...extra}}});
+  const offered = await plan(review,'gpt-6.3-astra');
+  assert.equal(offered.original_binding_option?.child_thread_id,review.childThreadId);
+  assert.equal(offered.reuse_child_thread_id,null);
+  const retained = await choose(review,{reasoningEffort:'medium'});
+  assert.equal(retained.native_spawn,null);
+  assert.equal(retained.slot_allocation.requested_model,'gpt-6.3-astra');
+  assert.equal(retained.slot_allocation.model,model);
+  assert.equal(retained.slot_allocation.model_changed,false);
+  assert.equal(retained.slot_allocation.reuse_task_nonce,review.taskNonce);
+  assert.equal(retained.slot_allocation.reuse_child_thread_id,review.childThreadId);
+  const marker = retained.required_message_prefix;
+  assert.match(marker,/^\[required-effort=medium\] \[original-binding=[a-f0-9]{64}\] $/);
+  assert.equal((await dispatch(review,marker)).output?.hookSpecificOutput?.permissionDecision,undefined);
+  assert.equal((await dispatch(review,marker,{target:desktop.agentPath})).reason,'original_binding_unconfirmed');
+  assert.equal((await dispatch(review,'[original-binding=broken] ')).reason,'original_binding_unconfirmed');
+  await assert.rejects(choose(review,{reasoningEffort:'high'}));
+  await assert.rejects(choose(review,{continueOriginal:desktop.childThreadId}));
+  await assert.rejects(choose(review,{currentModelThreadId:randomUUID()}));
+  await assert.rejects(choose(review,{workspace:router.workspace}));
+  await assert.rejects(choose(review,{routerSettings:{...switched,fixedExecutor:'deepseek'}}));
+  await assert.rejects(choose(review,{executor:'native:gpt-6.3-astra'}));
+  await assert.rejects(choose(desktop));
+  await assert.rejects(choose(memory));
+  await assert.rejects(choose(cua));
+  const cross = await choose(review,{workstream:'workstream_changed_label'});
+  assert.equal(cross.slot_allocation.reuse_child_thread_id,review.childThreadId);
+  save(catalogPath,{models:[cache.models[1]]});
+  await assert.rejects(choose(review),/Original model unavailable/);
+  assert.equal((await dispatch(review,marker)).reason,'original_binding_unconfirmed');
+  save(catalogPath,cache);
+  db.prepare("UPDATE threads SET model_provider='other' WHERE id=?").run(review.childThreadId);
+  await assert.rejects(choose(review));
+  assert.equal((await dispatch(review,marker)).reason,'original_binding_unconfirmed');
+  db.prepare("UPDATE threads SET model_provider='openai' WHERE id=?").run(review.childThreadId);
+  hist.prepare("UPDATE thread_turns SET turn_id='later' WHERE turn_id=?").run(review.turnId);
+  assert.equal((await dispatch(review,marker)).reason,'original_binding_unconfirmed');
+  hist.prepare("UPDATE thread_turns SET turn_id=? WHERE turn_id='later'").run(review.turnId);
+  const switchSettings = path.join(root,'switch.json');
+  await saveRouterSettings(switchSettings,switched);
+  const viaCli = cli('route',router.parentThreadId,['--workspace',router.workspace,'--slot','worker',
+    '--workstream',router.taskName,'--continue-original',router.childThreadId,'--settings',switchSettings,'--json']);
+  assert.equal(viaCli.status,0,viaCli.stderr);
+  const workerPrefix = JSON.parse(viaCli.stdout).required_message_prefix;
+  assert.equal((await dispatch(router,workerPrefix)).reason,'original_binding_unconfirmed');
+  await leases.reserve(router);
+  const writer = await leases.bind(router,router);
+  assert.equal((await dispatch(router,workerPrefix)).output?.hookSpecificOutput?.permissionDecision,undefined);
+  assert.equal((await plan(router,'gpt-6.3-astra')).action,'wait_existing_child');
+  await leases.finish(router,{registration:writer.writer.registration});
+  assert.equal((await dispatch(router,workerPrefix)).reason,'original_binding_unconfirmed');
+  assert.equal(JSON.parse(read(registry.file)).tasks[router.childThreadId].turn_count,2);
+  // Restore the isolated ledger before the existing read-only recovery cases.
+  save(registry.file,ledger);
+  console.log('PASS native model change keeps original ID, nonce, role and lease with live revalidation');
 
   // A present but short file, a nonpaginated host or a partial projection never qualifies.
   writeFileSync(router.rollout,'short');
