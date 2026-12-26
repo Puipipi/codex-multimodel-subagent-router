@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { EventEmitter, once } from "node:events";
+import { rm } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -314,14 +315,14 @@ test("Windows close terminates an owned wrapper process tree and releases its wo
     assert.equal(grandchildListing.error, undefined, "the process query completed");
     assert.equal(grandchildListing.status, 0, "the process query succeeded");
     assert.equal((grandchildListing.stdout ?? "").includes(`"${grandchildPid}"`), false, "the owned grandchild exited with its wrapper");
-    rmSync(ownedDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+    await rm(ownedDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     assert.equal(existsSync(ownedDir), false, "the working directory is unlocked after the owned process tree exits");
   } finally {
     if (grandchildPid && process.platform === "win32") {
       spawnSync("taskkill.exe", ["/PID", String(grandchildPid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 3000 });
     }
     if (child.exitCode === null && child.signalCode === null) child.kill();
-    if (existsSync(ownedDir)) rmSync(ownedDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+    if (existsSync(ownedDir)) await rm(ownedDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 });
 

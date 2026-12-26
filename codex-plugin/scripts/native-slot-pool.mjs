@@ -108,12 +108,19 @@ export function inferSlot({ explicitSlot = null, agentRole = null, model = null,
   return 'worker';
 }
 
+export function normalizeReasoningEffort(value) {
+  const effort = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return /^[a-z][a-z0-9_-]{0,31}$/.test(effort) ? effort : null;
+}
+
 export function readSqliteChildren({
   parentThreadId,
   env = process.env,
   dbPath = currentModelDatabasePath(env),
   Database = DatabaseSync,
   limit = 80,
+  checkLegacyPaths = false,
+  childThreadId = null,
   inventory = {},
 } = {}) {
   if (!parentThreadId || !dbPath || !existsSync(dbPath)) return [];
@@ -133,12 +140,21 @@ export function readSqliteChildren({
       cols.has('agent_role') ? 'agent_role' : 'NULL AS agent_role',
       cols.has('agent_path') ? 'agent_path' : 'NULL AS agent_path',
       cols.has('model_provider') ? 'model_provider' : 'NULL AS model_provider',
+      cols.has('reasoning_effort') ? 'reasoning_effort' : 'NULL AS reasoning_effort',
       cols.has('tokens_used') ? 'tokens_used' : '0 AS tokens_used',
       cols.has('cwd') ? 'cwd' : 'NULL AS cwd',
+      cols.has('history_mode') ? 'history_mode' : 'NULL AS history_mode',
+      checkLegacyPaths && hasEdges ? `(SELECT count(*) FROM threads other
+        WHERE other.agent_path = threads.agent_path AND CASE WHEN json_valid(other.source)
+          THEN json_extract(other.source,'$.subagent.thread_spawn.parent_thread_id') END =
+          json_extract(threads.source,'$.subagent.thread_spawn.parent_thread_id')) AS path_count`
+        : 'NULL AS path_count',
       hasEdges ? `CASE WHEN EXISTS (
         SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = threads.id
         AND e.parent_thread_id = json_extract(threads.source,'$.subagent.thread_spawn.parent_thread_id')
         AND e.status = 'open')
+        AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = threads.id
+          AND e.parent_thread_id IS NOT json_extract(threads.source,'$.subagent.thread_spawn.parent_thread_id'))
         AND agent_path = json_extract(source,'$.subagent.thread_spawn.agent_path')
         AND agent_role IS json_extract(source,'$.subagent.thread_spawn.agent_role')
         THEN rollout_path END AS verified_rollout` : 'NULL AS verified_rollout',
@@ -146,12 +162,13 @@ export function readSqliteChildren({
     const rows = db.prepare(
       `SELECT ${selectCols} FROM threads
        WHERE CASE WHEN json_valid(source) THEN json_extract(source, '$.subagent.thread_spawn.parent_thread_id') END = ?
-       ${archivedClause} ORDER BY updated_at DESC LIMIT ?`,
-    ).all(parentThreadId, limit);
+       ${childThreadId ? 'AND id = ?' : ''} ${archivedClause} ORDER BY updated_at DESC LIMIT ?`,
+    ).all(parentThreadId, ...(childThreadId ? [childThreadId] : []), limit);
     inventory.available = true;
     return rows.map((row) => ({
       child_thread_id: String(row.id),
       model: typeof row.model === 'string' ? row.model.trim() : null,
+      reasoning_effort: row.verified_rollout ? normalizeReasoningEffort(row.reasoning_effort) : null,
       agent_role: typeof row.agent_role === 'string' ? row.agent_role.trim() : null,
       agent_path: typeof row.agent_path === 'string' ? row.agent_path.trim() : null,
       provider_id: typeof row.model_provider === 'string' ? row.model_provider.trim() : null,
@@ -160,6 +177,8 @@ export function readSqliteChildren({
       created_at_ms: Number(row.created_at || 0) * 1000,
       cwd: typeof row.cwd === 'string' ? row.cwd : null,
       verified_rollout: row.verified_rollout,
+      history_mode: row.history_mode,
+      path_count: row.path_count,
       identity_unconfirmed: Boolean(hasEdges && !row.verified_rollout),
     }));
   } catch {
@@ -172,7 +191,7 @@ export function readSqliteChildren({
 // Use the host's per-child projection, not message counts, wait results or
 // registration calls. A snapshot is evidence only. It cannot grant ownership,
 // authorize a new child, finish a task or release a writer lease.
-function readTurnObservations(rows, dbPath, Database) {
+export function readTurnObservations(rows, dbPath, Database = DatabaseSync) {
   const result = new Map();
   const verified = rows.filter(row => row.verified_rollout && row.agent_path);
   if (!verified.length) return result;
@@ -188,15 +207,44 @@ function readTurnObservations(rows, dbPath, Database) {
       count(*) FILTER (WHERE status='interrupted' AND completed_at IS NOT NULL) OVER () AS interrupted,
       (SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?) AS indexed
       FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1`);
+    // A paginated host may intentionally discard the original JSONL. Require a
+    // complete local projection for the exact latest turn, including its items.
+    let paginated;
+    try {
+      paginated = db.prepare(`SELECT 1 FROM thread_turns t
+        JOIN thread_history_projection_state p ON p.thread_id=t.thread_id
+        WHERE t.thread_id=? AND t.turn_id=? AND t.status IN ('completed','interrupted')
+        AND t.started_at > 0 AND t.completed_at >= t.started_at
+        AND t.started_at >= ? AND t.completed_at <= ?
+        AND (t.completed_at = ? OR (p.next_rollout_ordinal > t.rollout_end_ordinal + 1
+          AND p.next_rollout_byte_offset > t.rollout_end_byte_offset))
+        AND t.rollout_ordinal >= 0 AND t.rollout_end_ordinal >= t.rollout_ordinal
+        AND t.rollout_byte_offset >= 0 AND t.rollout_end_byte_offset > t.rollout_byte_offset
+        AND p.next_rollout_ordinal > t.rollout_end_ordinal
+        AND p.next_rollout_byte_offset >= t.rollout_end_byte_offset
+        AND length(p.items_revision)>0 AND p.items_revision_byte_offset=p.next_rollout_byte_offset
+        AND NOT EXISTS (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id
+          AND n.turn_id<>t.turn_id AND (n.rollout_ordinal>=t.rollout_ordinal OR n.started_at>t.started_at))
+        AND EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id)`);
+    } catch { /* file-backed hosts can lack these columns */ }
     for (const child of verified) {
       const row = query.get(child.child_thread_id, child.child_thread_id);
       if (!row?.turn_id) continue;
-      let current = false;
-      try { current = row.indexed === statSync(child.verified_rollout).size; } catch { /* missing or rotating rollout */ }
+      let evidence = 'unconfirmed';
+      try {
+        const file = statSync(child.verified_rollout);
+        if (file.isFile() && file.size > 0 && file.size === row.indexed) evidence = 'rollout_file';
+      } catch (error) {
+        if (error.code === 'ENOENT' && child.history_mode === 'paginated'
+            && paginated?.get(child.child_thread_id, row.turn_id, child.created_at_ms/1000,
+              child.updated_at_ms/1000, child.updated_at_ms/1000)) evidence = 'paginated_index';
+      }
       result.set(child.child_thread_id, {
-        agent_path: child.agent_path, model: child.model, total: row.total, completed: row.completed,
+        agent_path: child.agent_path, model: child.model, reasoning_effort: child.reasoning_effort,
+        total: row.total, completed: row.completed,
         interrupted: row.interrupted, last_turn_id: row.turn_id, last_turn_status: row.status,
-        verified_end: current && row.completed_at != null && ['completed','interrupted'].includes(row.status),
+        turn_evidence:evidence, completed_at:row.completed_at,
+        verified_end: evidence !== 'unconfirmed' && row.completed_at != null && ['completed','interrupted'].includes(row.status),
       });
     }
   } catch {
@@ -241,15 +289,16 @@ function observedCounts(entry, observations) {
     registration_count:registration, turn_count:turn.total, turn_source:observations.source,
     turn_observed_at_ms:observations.at, completed_turns:turn.completed, interrupted_turns:turn.interrupted,
     last_turn_id:turn.last_turn_id, last_turn_status:turn.last_turn_status,
+    turn_evidence:turn.turn_evidence,
     host_turn_unconfirmed:turn.verified_end !== true || !['completed','interrupted'].includes(turn.last_turn_status),
   };
 }
 
 function turnFields(entry) {
   const {turn_count, registration_count, turn_source, turn_observed_at_ms, completed_turns, interrupted_turns,
-    last_turn_id, last_turn_status, host_turn_unconfirmed} = entry;
+    last_turn_id, last_turn_status, turn_evidence, host_turn_unconfirmed} = entry;
   return {turn_count, registration_count, turn_source, turn_observed_at_ms, completed_turns, interrupted_turns,
-    last_turn_id, last_turn_status, host_turn_unconfirmed};
+    last_turn_id, last_turn_status, turn_evidence, host_turn_unconfirmed};
 }
 
 function parseIsoMs(value) {
@@ -267,6 +316,23 @@ export function normalizeWorkstream(value) {
 }
 
 const NATIVE_EXECUTORS = new Set(['native', 'luna', 'same']);
+
+// An old display path is not an ID. Even a unique match is only a repair
+// candidate until the host parent explicitly reconciles under both locks.
+export function legacyWorkerMatches(task, child) {
+  if (!task || !child?.verified_rollout || child.path_count !== 1 ||
+      child.provider_id !== 'openai' || child.agent_role !== 'worker' ||
+      /_(?:computer_use|explorer)$/.test(child.agent_path) || /terra/i.test(child.model) ||
+      !/^\/root\/workstream_[a-z0-9_]{1,109}$/.test(child.agent_path) ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(child.child_thread_id) ||
+      !task.model || child.model !== task.model || !task.task_nonce ||
+      !(child.created_at_ms > 0 && Date.parse(task.created_at) >= child.created_at_ms) ||
+      task.binding || task.native_explorer || task.native_computer_use || task.writer_registration != null ||
+      task.reopen_authority_revoked || task.status !== 'completed' ||
+      (task.slot && task.slot !== 'worker') || (task.task_name && '/root/'+task.task_name !== child.agent_path) ||
+      !normalizePathForMatch(task.workspace) || normalizePathForMatch(task.workspace) !== normalizePathForMatch(child.cwd)) return false;
+  return task.child_thread_id === child.agent_path || task.child_thread_id === child.child_thread_id;
+}
 
 function matchesExecutorAndModel(entry, {executor, model, profileId}) {
   return entry.model === model && entry.profile_id === (profileId ?? null)
@@ -299,7 +365,8 @@ export async function inspectSlotPool({
   }
   const inventory = {};
   const sqliteRows = includeSqlite && parentThreadId
-    ? readSqliteChildren({ parentThreadId, env, dbPath, Database, inventory })
+    ? readSqliteChildren({ parentThreadId, env, dbPath, Database, inventory,
+        checkLegacyPaths:ownedTasks?.some(t => typeof t.child_thread_id === 'string' && t.child_thread_id.startsWith('/root/')) })
     : [];
   const observations = includeSqlite && parentThreadId && ownedTasks !== null
     ? await turnObservations({rows:sqliteRows, dbPath, Database, stateDir, parentThreadId,
@@ -307,14 +374,21 @@ export async function inspectSlotPool({
     : {turns:new Map()};
 
   const merged = new Map();
+  const fence = readAuthorityFence(stateDir);
 
   for (const task of ownedTasks ?? []) {
-    const id = task.child_thread_id;
+    const legacyPath = typeof task.child_thread_id === 'string' && task.child_thread_id.startsWith('/root/') ? task.child_thread_id : null;
+    const alias = legacyPath && fence.ok && !fence.ids.has(legacyPath) && sqliteRows.find(row =>
+      legacyWorkerMatches(task,row) && !fence.ids.has(row.child_thread_id) &&
+      !ownedTasks.some(other => other !== task && (other.child_thread_id === row.child_thread_id ||
+        other.task_nonce === task.task_nonce || other.task_name === legacyPath.slice(6))));
+    const id = alias?.child_thread_id || task.child_thread_id;
     const updatedMs = parseIsoMs(task.last_used_at || task.updated_at || task.created_at);
     merged.set(id, {
       child_thread_id: id,
       task_nonce: task.task_nonce || null,
-      task_name: task.task_name || null,
+      task_name: task.task_name || legacyPath?.slice(6) || null,
+      ...(legacyPath ? {legacy_child_key:legacyPath, requires_identity_reconciliation:true} : {}),
       lane_id: task.lane_id || null,
       scope: task.scope || null,
       handoff_summary: task.handoff_summary || null,
@@ -332,7 +406,7 @@ export async function inspectSlotPool({
         model: task.binding?.model || task.model,
         taskName: task.task_name,
       }),
-      slot_explicit: VALID_SLOTS.has(task.slot) || ['worker', 'explorer', 'computer-use'].includes(task.binding?.role),
+      slot_explicit: Boolean(legacyPath) || VALID_SLOTS.has(task.slot) || ['worker', 'explorer', 'computer-use'].includes(task.binding?.role),
       status: task.status || 'unknown',
       turn_count: Number(task.turn_count || 1),
       tokens_used: 0,
@@ -352,6 +426,11 @@ export async function inspectSlotPool({
         (existing.task_name && derivedName !== existing.task_name)
       ));
       if (existing.host_identity_unconfirmed) continue;
+      if (row.verified_rollout) {
+        existing.host_workspace = row.cwd;
+        existing.paginated = row.history_mode === 'paginated';
+      }
+      existing.reasoning_effort = row.reasoning_effort;
       existing.agent_path = row.agent_path || existing.agent_path;
       existing.role = existing.role || row.agent_role;
       existing.provider_id = existing.provider_id || row.provider_id;
@@ -372,6 +451,7 @@ export async function inspectSlotPool({
         task_name: derivedName,
         agent_path: row.agent_path,
         model: row.model,
+        reasoning_effort: row.reasoning_effort,
         executor: null,
         profile_id: null,
         role: row.agent_role,
@@ -393,11 +473,15 @@ export async function inspectSlotPool({
     const normalized = normalizePathForMatch(entryWorkspace);
     return Boolean(normalized && (normalized === requestedWorkspace || projectDirectories.has(normalized)));
   };
-  const fence = readAuthorityFence(stateDir);
   const entries = [];
   for (const entry of merged.values()) {
     if (!sameProject(entry.workspace)) continue;
     Object.assign(entry, observedCounts(entry, observations));
+    if (entry.host_workspace && !sameProject(entry.host_workspace)) delete entry.host_workspace;
+    if (entry.paginated && entry.turn_source !== 'host_index') entry.host_turn_unconfirmed = true;
+    if (entry.turn_source === 'host_snapshot') {
+      entry.reasoning_effort = normalizeReasoningEffort(observations.turns.get(entry.child_thread_id)?.reasoning_effort);
+    }
     const idleSeconds = entry.updated_at_ms > 0
       ? Math.max(0, Math.round((nowMs - entry.updated_at_ms) / 1000))
       : null;
@@ -411,6 +495,7 @@ export async function inspectSlotPool({
       && !authorityFenced
       && !authorityRevoked
       && !isBusy
+      && !entry.requires_identity_reconciliation
       && !entry.host_identity_unconfirmed
       && !entry.host_turn_unconfirmed
       && !isTerminalBad
@@ -429,6 +514,7 @@ export async function inspectSlotPool({
           ? 'authority_revoked'
           : isTerminalBad
             ? `status:${entry.status}`
+            : entry.requires_identity_reconciliation ? 'legacy_identity_unconfirmed'
             : entry.host_identity_unconfirmed ? 'host_identity_unconfirmed'
             : entry.host_turn_unconfirmed ? 'host_turn_unconfirmed'
             : null,
@@ -456,6 +542,26 @@ export async function inspectSlotPool({
   };
 }
 
+// CLI input is a comparison aid, never a grant. Do not persist it, rewrite
+// host_turn_unconfirmed, or pass it into dispatch, board or lease decisions.
+export function compareHostTurn(roster, receipt) {
+  const {thread,turns} = receipt ?? {};
+  const entries = roster.entries.filter(e => e.child_thread_id === thread?.id);
+  const entry = entries[0];
+  if (entries.length !== 1 || entry.source !== 'merged' || entry.turn_source !== 'host_index' ||
+      entry.state !== 'confirm_latest_turn' || entry.last_turn_status !== 'inProgress' ||
+      !['idle','notLoaded'].includes(thread?.status?.type) ||
+      !Array.isArray(turns) || turns.length !== 1 || !turns[0]?.id ||
+      turns[0].id !== entry.last_turn_id || !['interrupted','completed'].includes(turns[0].status) ||
+      (thread.model && thread.model !== entry.model) ||
+      !entry.host_workspace || (thread.cwd && normalizePathForMatch(thread.cwd) !== normalizePathForMatch(entry.host_workspace))) {
+    throw new Error('Latest native turn and registered child could not be matched');
+  }
+  return {child_thread_id:thread.id, turn_id:entry.last_turn_id,
+    projected_status:entry.last_turn_status, reported_status:turns[0].status,
+    resolution:'host_reported_'+turns[0].status, advisory_only:true, requires_host_confirmation:true};
+}
+
 export async function inspectWorkstreamRoster(options = {}) {
   const { parentThreadId, workspace } = options;
   if (!parentThreadId) return { status: 'identity_unconfirmed', entries: [] };
@@ -472,6 +578,7 @@ export async function inspectWorkstreamRoster(options = {}) {
       slot: entry.slot,
       role: entry.role,
       model: entry.model,
+      reasoning_effort: entry.reasoning_effort ?? null,
       provider_id: entry.provider_id ?? null,
       scope: entry.scope ?? null,
       handoff_summary: entry.handoff_summary ?? null,
@@ -479,9 +586,12 @@ export async function inspectWorkstreamRoster(options = {}) {
       source: entry.source,
       ...turnFields(entry),
       recorded_status: entry.source === 'sqlite' ? null : entry.status,
+      ...(entry.host_turn_unconfirmed && entry.host_workspace ? {host_workspace:entry.host_workspace} : {}),
+      ...(entry.legacy_child_key ? {legacy_child_key:entry.legacy_child_key} : {}),
       state: entry.source === 'sqlite' ? 'unknown'
         : entry.authority_fenced || entry.reopen_authority_revoked ? 'unavailable'
         : entry.busy ? 'recorded_running'
+        : entry.requires_identity_reconciliation ? 'reconcile_legacy_identity'
         : entry.host_turn_unconfirmed ? 'confirm_latest_turn'
         : entry.retire_reason ? 'unavailable'
         : entry.reusable ? 'reuse_candidate' : 'unknown',
@@ -509,6 +619,9 @@ export async function resolveSlotAllocation({
   role = null,
   executor = null,
   model = null,
+  reasoning_effort: rawEffort = null,
+  reasoningEffort = rawEffort,
+  preferredEffort = null,
   profileId = null,
   stateDir = undefined,
   env = process.env,
@@ -526,8 +639,12 @@ export async function resolveSlotAllocation({
     ? 'workstream_' + (project || workspaceProject) + '_' + normalizedSlot.replace('-', '_')
     : null;
   const key = normalizeWorkstream(workstream);
+  const effort = normalizeReasoningEffort(reasoningEffort);
+  if (reasoningEffort != null && !effort) throw new Error('Invalid reasoning_effort');
   const base = {
     slot: normalizedSlot,
+    ...(effort ? {requested_reasoning_effort:effort} : {}),
+    ...(preferredEffort ? {preferred_reasoning_effort:normalizeReasoningEffort(preferredEffort)} : {}),
     ...(project ? { project_id: project } : {}),
     model,
     recommended_task_name: projectTaskName || key || canonicalSlotTaskName(normalizedSlot, model || executor || 'default'),
@@ -555,10 +672,22 @@ export async function resolveSlotAllocation({
       existing_model: pathCollision.model};
   }
   const candidates = pool.entries.filter(entry => entry.source !== 'sqlite' && entry.slot === normalizedSlot);
+  // Keep the original binding. A different effort never makes a slot vacant.
+  function effortConflict(entry) {
+    if (!effort || (entry.retire_reason && entry.retire_reason !== 'host_turn_unconfirmed')
+        || !matchesExecutorAndModel(entry, {executor,model,profileId})) return null;
+    const actual = entry.turn_source === 'host_snapshot' ? null : entry.reasoning_effort;
+    if (actual === effort) return null;
+    return {...base, ...turnFields(entry), existing_child_thread_id:entry.child_thread_id, existing_agent_path:entry.agent_path,
+      existing_model:entry.model, existing_reasoning_effort:actual ?? null, reuse_workstream:entry.task_name,
+      requires_host_confirmation:true, busy:entry.busy,
+      action:actual ? 'report_effort_switch_unavailable' : 'report_existing_child_unconfirmed',
+      reason:actual ? 'reasoning_effort_mismatch_no_inplace_switch' : 'reasoning_effort_unconfirmed'};
+  }
   const sameWorkstream = key ? candidates.filter(entry => entry.task_name === key) : [];
   const busySameWorkstream = sameWorkstream.find(entry => entry.busy);
   if (busySameWorkstream) {
-    return {...base, action: 'wait_existing_child', existing_child_thread_id: busySameWorkstream.child_thread_id,
+    return effortConflict(busySameWorkstream) ?? {...base, action: 'wait_existing_child', existing_child_thread_id: busySameWorkstream.child_thread_id,
       existing_agent_path: busySameWorkstream.agent_path, existing_model: busySameWorkstream.model,
       same_workstream: true, reason: 'existing_child_busy'};
   }
@@ -572,7 +701,7 @@ export async function resolveSlotAllocation({
       !entry.role || registeredRoleMatches(entry.role, requestedRole, normalizedSlot));
     const busyOtherWorkstream = occupiedLane.find(entry => entry.busy);
     if (busyOtherWorkstream) {
-      return {...base, action: 'wait_existing_child', existing_child_thread_id: busyOtherWorkstream.child_thread_id,
+      return effortConflict(busyOtherWorkstream) ?? {...base, action: 'wait_existing_child', existing_child_thread_id: busyOtherWorkstream.child_thread_id,
         existing_agent_path: busyOtherWorkstream.agent_path, existing_model: busyOtherWorkstream.model,
         reuse_workstream: busyOtherWorkstream.task_name,
         same_workstream: false, cross_workstream_reuse: true, reason: 'existing_child_busy'};
@@ -581,8 +710,9 @@ export async function resolveSlotAllocation({
       && model && executor && matchesExecutorAndModel(entry, {executor, model, profileId})));
     const reusable = reusableLane.find(entry => entry.task_name === projectTaskName) || reusableLane[0];
     if (reusable) {
-      return {
+      return effortConflict(reusable) ?? {
         ...base,
+        existing_reasoning_effort: reusable.reasoning_effort ?? null,
         recommended_task_name: reusable.task_name || base.recommended_task_name,
         action: 'followup_task',
         requires_host_confirmation: true,
@@ -608,6 +738,7 @@ export async function resolveSlotAllocation({
       && !matchesExecutorAndModel(entry, {executor, model, profileId}));
     if (incompatibleExisting) {
       return {...base, action: 'report_model_switch_unavailable',
+        ...turnFields(incompatibleExisting), requires_host_confirmation:true,
         existing_child_thread_id: incompatibleExisting.child_thread_id,
         existing_agent_path: incompatibleExisting.agent_path,
         existing_model: incompatibleExisting.model,
@@ -625,7 +756,7 @@ export async function resolveSlotAllocation({
         reuse_workstream:unknownBinding.task_name, requires_host_confirmation:true};
     }
     const uncertain = occupiedLane.find(entry => !TERMINAL_BAD_STATUSES.has(entry.status));
-    if (uncertain) return {...base, action:'report_existing_child_unconfirmed', reason:uncertain.retire_reason || 'role_or_status_unconfirmed',
+    if (uncertain) return effortConflict(uncertain) ?? {...base, action:'report_existing_child_unconfirmed', reason:uncertain.retire_reason || 'role_or_status_unconfirmed',
       existing_child_thread_id:uncertain.child_thread_id, existing_agent_path:uncertain.agent_path,
       requires_host_confirmation:true, ...turnFields(uncertain)};
     const historical = pool.entries.find(entry => entry.source === 'sqlite' && entry.slot === normalizedSlot
@@ -655,11 +786,14 @@ export async function resolveSlotAllocation({
   if (!matchesExecutorAndModel(existing, {executor, model, profileId})) {
     return {...existingInfo, action: 'report_model_switch_unavailable', reason: 'model_mismatch_no_inplace_switch'};
   }
+  const conflict = effortConflict(existing);
+  if (conflict) return conflict;
   if (!existing.reusable) {
     return {...existingInfo, action: 'report_existing_child_unconfirmed', reason: existing.retire_reason || 'existing_child_not_reusable'};
   }
   return {
     ...base,
+    existing_reasoning_effort: existing.reasoning_effort ?? null,
     action: 'followup_task',
     requires_host_confirmation: true,
     reuse_child_thread_id: existing.child_thread_id,
@@ -778,12 +912,12 @@ export async function formatPoolSummaryForHook({
     const e = bestBySlot.get(slotName);
     if (!e) continue;
     const handle = e.agent_path || e.task_name || e.child_thread_id.slice(0, 12);
-    const modelTag = e.model || 'unknown';
+    const modelTag = (e.model || 'unknown') + (e.reasoning_effort ? '/' + e.reasoning_effort : '');
     const heat = e.cache_hot ? '热' : '暖';
     const handoff = formatHandoffSnippet(e.handoff_summary);
     const detail = handoff ? `${modelTag},${heat}${formatIdleShort(e.idle_seconds)};交接:${handoff}` : `${modelTag},${heat}${formatIdleShort(e.idle_seconds)}`;
     items.push(`${slotName}=${e.task_name} → ${handle}(${detail})`);
   }
   if (items.length === 0) return '';
-  return `当前工作区的续用候选：${items.join(' | ')}。用宿主确认目标空闲且可续用后，同模型同工作线优先 followup_task；模型改变且宿主不支持原地切模型时告知主会话，不自动新建或沿用旧模型。`;
+  return `当前工作区的续用候选：${items.join(' | ')}。用宿主确认目标空闲且可续用后，同模型同工作线且符合明确指定的推理强度时优先 followup_task；模型改变且宿主不支持原地切模型时告知主会话，不自动新建或沿用旧模型。`;
 }

@@ -3,7 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { lstat, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { loadRouterSettings, packagedLocalAppData } from "./native-api-settings.mjs";
+import { currentModelDatabasePath } from "./native-current-model.mjs";
 import {
   canonicalWorkspace, normalizePathForMatch, hashThread, resolveStateDir, withFileLock, writeJsonAtomic,
 } from "./plugin-state.mjs";
@@ -184,20 +186,22 @@ export class NativeTasks {
     return value;
   }
 
-  async _mutate(operation) {
+  async _mutate(operation, beforeCommit) {
     return withFileLock(this.lock, async () => {
       const data = await this._read();
       const result = await operation(data);
       data.version = 1;
       data.updated_at = new Date().toISOString();
+      if (beforeCommit) await beforeCommit(result);
       await writeJsonAtomic(this.file, data);
       return result;
     });
   }
 
-  async begin({ parentThreadId, childThreadId, model, workspace = null, taskNonce = null, binding = null, slot = null, taskName = null, laneId = null, scope = null, handoffSummary = null }, {writer = false} = {}) {
+  async begin({ parentThreadId, childThreadId, model, workspace = null, taskNonce = null, binding = null, slot = null, taskName = null, laneId = null, scope = null, handoffSummary = null }, {publishWriter} = {}) {
     const parent = parentId(parentThreadId);
     const child = childId(childThreadId);
+    if (child.startsWith("/root/")) throw new Error("Use the native child thread ID, not its agent path");
     const task = taskNonce === null || taskNonce === undefined ? null : nonce(taskNonce);
     const normalizedBinding = normalizeBinding(binding);
     const normalizedSlot = typeof slot === "string" && ["worker", "explorer", "computer-use"].includes(slot.trim()) ? slot.trim() : null;
@@ -213,7 +217,9 @@ export class NativeTasks {
         throw new Error("This child thread belongs to another parent chat");
       }
       if (existing?.native_explorer || existing?.native_computer_use) throw new Error("A registered native explorer or desktop child cannot be rebound through a writer or gateway");
-      if (existing?.writer_registration && !writer) throw new Error("An active writer must use its workspace lease");
+      if (existing?.writer_registration != null || (publishWriter && existing && !FINISHED_STATUSES.has(existing.status))) {
+        throw new Error("An active writer must finish with its workspace lease before rebinding");
+      }
       if (existing) {
         assertReopenAuthorityAllowed(this.stateDir, existing, child);
       } else {
@@ -295,7 +301,7 @@ export class NativeTasks {
           ...(existing.reopen_authority_conflict_reason ? { reopen_authority_conflict_reason: existing.reopen_authority_conflict_reason } : {}),
         } : {}),
         turn_count: registration,
-        ...(writer ? {writer_registration: registration} : {}),
+        ...(publishWriter ? {writer_registration: registration} : {}),
         workspace: existing?.workspace ?? workspace,
         status: "running",
         created_at: existing?.created_at ?? at,
@@ -304,7 +310,7 @@ export class NativeTasks {
       };
       if (gatewayReservation) delete data.dispatches[task];
       return { ...data.tasks[child], owner: undefined };
-    });
+    }, publishWriter);
   }
 
   async registerNativeRole({ parentThreadId, childThreadId, workspace, taskName, taskNonce, model, slot = "explorer" }) {
@@ -323,9 +329,7 @@ export class NativeTasks {
     const requestedWorkspace = await canonicalWorkspace(workspace);
     const owner = hashThread(parent);
     const agentPath = `/root/${taskName}`;
-    const [{ DatabaseSync }, { currentModelDatabasePath }] = await Promise.all([
-      import("node:sqlite"), import("./native-current-model.mjs"),
-    ]);
+    const { DatabaseSync } = await import("node:sqlite");
 
     return this._mutate(async (data) => {
       const existing = data.tasks[child];
@@ -480,6 +484,8 @@ export class NativeTasks {
       const existing = data.tasks[child];
       if (!existing || existing.owner !== hashThread(parent)) throw new Error("This child thread belongs to another parent chat");
       if (writer && (existing.child_thread_id !== child || existing.task_nonce !== writer.task_nonce ||
+          existing.status !== "running" || existing.writer_registration !== writer.registration ||
+          existing.turn_count !== writer.registration ||
           !existing.workspace || !await sameWorkspace(existing.workspace, writer.workspace))) {
         throw new Error("Writer registration does not match the lease");
       }
@@ -615,12 +621,6 @@ export class NativeWriterLease {
     const paths = await this._paths(workspace);
     return withFileLock(paths.guard, async () => {
       const existing = await readJson(paths.lease);
-      if (existing) {
-        if (existing.owner !== owner || existing.task_nonce !== task) {
-          throw new Error(`Workspace is already reserved by another native task in ${paths.canonical}; only an explicit release or a known terminal task may clear it`);
-        }
-        return { ...existing, owner: undefined };
-      }
       const at = new Date().toISOString();
       const lease = {
         version: 2,
@@ -632,9 +632,104 @@ export class NativeWriterLease {
         created_at: at,
         updated_at: at,
       };
+      if (existing) {
+        const conflict = () => new Error(`Workspace is already reserved by another native task in ${paths.canonical}; original completed registration not confirmed`);
+        if (existing.version !== 2 || existing.owner !== owner || existing.workspace !== paths.canonical) throw conflict();
+        if (existing.task_nonce === task) {
+          if (existing.state === "active" && !Object.hasOwn(existing,"registration")) {
+            throw new Error("Legacy writer is already bound. Verify the original completed child with reconcile-legacy before reserving again");
+          }
+          return { ...existing, owner: undefined };
+        }
+        // A legacy bind could publish an active lease before rejecting a changed
+        // nonce. Only the original completed worker can reclaim that exact case.
+        if (existing.state !== "active" || !existing.child_thread_id || !existing.task_nonce ||
+            Object.hasOwn(existing, "registration")) throw conflict();
+        const registry = new NativeTasks({stateDir:this.stateDir});
+        return withFileLock(registry.lock, async () => {
+          const {tasks, dispatches} = await registry._read({requireExisting:true});
+          const child = existing.child_thread_id;
+          const row = tasks[child];
+          const collisions = new Set([task, nonce(existing.task_nonce)]);
+          if (!row || row.child_thread_id !== child || row.owner !== owner || row.slot !== "worker" ||
+              row.task_nonce !== task || row.status !== "completed" || row.writer_registration != null ||
+              row.native_explorer || row.native_computer_use || row.reopen_authority_revoked ||
+              !row.workspace || !await sameWorkspace(row.workspace, paths.canonical) ||
+              Object.entries(dispatches).some(([key, intent]) => collisions.has(key) || intent?.reuse_child_id === child) ||
+              Object.values(tasks).some(other => other !== row && collisions.has(other.task_nonce))) throw conflict();
+          assertReopenAuthorityAllowed(this.stateDir, row, child);
+          await writeJsonAtomic(paths.lease, lease);
+          return { ...lease, owner:undefined, recovered_conflicting_binding:true };
+        });
+      }
       await writeJsonAtomic(paths.lease, lease);
       return { ...lease, owner: undefined };
     });
+  }
+
+  // Explicit parent repair only. Never run on a hook, roster read or board poll.
+  // The old worker's authority cannot move to a new nonce, model or worktree.
+  async reconcileLegacy({workspace, parentThreadId, childThreadId}) {
+    const parent = parentId(parentThreadId);
+    const owner = hashThread(parent);
+    const id = childId(childThreadId);
+    const paths = await this._paths(workspace);
+    const registry = new NativeTasks({stateDir:this.stateDir});
+    const {readSqliteChildren, readTurnObservations, legacyWorkerMatches} = await import("./native-slot-pool.mjs");
+    return withFileLock(paths.guard, () => withFileLock(registry.lock, async () => {
+      const data = await registry._read({requireExisting:true});
+      const {tasks,dispatches} = data;
+      const lease = await readJson(paths.lease);
+      const dbPath = currentModelDatabasePath();
+      const [child] = readSqliteChildren({parentThreadId:parent,dbPath,checkLegacyPaths:true,childThreadId:id});
+      const alias = child?.agent_path;
+      if (!alias || (Object.hasOwn(tasks,id) && Object.hasOwn(tasks,alias))) {
+        throw new Error("Missing or conflicting native worker identity");
+      }
+      const key = Object.hasOwn(tasks,id) ? id : alias;
+      const row = tasks[key];
+      if (!legacyWorkerMatches(row,child) || row.owner !== owner || row.child_thread_id !== key ||
+          await canonicalWorkspace(row.workspace) !== paths.canonical ||
+          await canonicalWorkspace(child.cwd) !== paths.canonical) {
+        throw new Error("Unique completed native worker registration not confirmed");
+      }
+      const task = nonce(row.task_nonce);
+      const name = alias.slice(6);
+      if (Object.values(tasks).some(t => t !== row && (t.task_nonce === task ||
+          [id,alias].includes(t.child_thread_id) || (t.owner === owner && t.task_name === name))) ||
+          Object.entries(dispatches).some(([k,d]) => k === task || [id,alias].includes(d?.reuse_child_id))) {
+        throw new Error("Registration collision or pending dispatch");
+      }
+      const turn = readTurnObservations([child],dbPath).get(id);
+      if (!turn?.verified_end || turn.last_turn_status !== "completed" ||
+          !Number.isSafeInteger(turn.completed_at) || turn.completed_at <= 0 ||
+          !(Date.parse(row.updated_at) >= turn.completed_at * 1000) ||
+          !Number.isSafeInteger(row.turn_count) || row.turn_count < 1 || turn.total < row.turn_count) {
+        throw new Error("No verified completed latest host turn for this worker");
+      }
+      if (lease) {
+        const updated = Date.parse(lease.updated_at);
+        if (key !== id || lease.version !== 2 || lease.state !== "active" || lease.owner !== owner ||
+            lease.child_thread_id !== id || lease.task_nonce !== task || lease.workspace !== paths.canonical ||
+            Object.hasOwn(lease,"registration") || !(Date.parse(lease.created_at) <= updated) ||
+            !(updated <= Date.parse(row.updated_at)) || !(updated <= turn.completed_at * 1000 + 999) ||
+            !(await lstat(paths.lease)).isFile()) throw new Error("Cannot retire this writer lease");
+      }
+      const fence = readAuthorityFence(this.stateDir);
+      for (const target of [parent,alias,id]) assertReopenAuthorityAllowed(this.stateDir,row,target,fence);
+      const changed = key !== id || !row.task_name || !row.slot;
+      if (changed) {
+        delete tasks[key];
+        tasks[id] = {...row,child_thread_id:id,task_name:name,slot:"worker"};
+        data.updated_at = new Date().toISOString();
+        await writeJsonAtomic(registry.file,data);
+      }
+      // Commit the registry first. On interruption the original lease remains
+      // blocking, and a second invocation must pass every check again.
+      if (lease) await unlink(paths.lease);
+      return {child_thread_id:id,task_name:name,registration_updated:changed,
+        retired_legacy_lease:Boolean(lease),confirmed_turn_id:turn.last_turn_id};
+    }));
   }
 
   // Lock order for both operations: workspace lease, then native registry.
@@ -645,7 +740,7 @@ export class NativeWriterLease {
     const paths = await this._paths(workspace);
     return withFileLock(paths.guard, async () => {
       const existing = await readJson(paths.lease);
-      if (!existing || existing.owner !== owner || existing.task_nonce !== task || existing.workspace !== paths.canonical) {
+      if (!existing || existing.version !== 2 || existing.owner !== owner || existing.task_nonce !== task || existing.workspace !== paths.canonical) {
         throw new Error("The workspace reservation changed before the native child was bound; refusing to continue");
       }
       if (existing.child_thread_id && existing.child_thread_id !== child) {
@@ -656,34 +751,51 @@ export class NativeWriterLease {
   }
 
   async bind(identity, registration = null) {
+    if (childId(identity.childThreadId).startsWith("/root/")) throw new Error("Use the native child thread ID, not its agent path");
     return this._withWriter(identity, async (paths, existing, child) => {
-      if (existing.state !== "reserved" && !(existing.state === "active" && existing.child_thread_id === child)) {
-        throw new Error("Invalid writer reservation state");
+      if (!registration && existing.state === "active" && existing.child_thread_id === child) {
+        return { ...existing, owner:undefined };
       }
-      // Leave the reservation untouched if ownership, model or provider checks fail.
-      const task = registration && await new NativeTasks({stateDir:this.stateDir}).begin({
-        ...registration, parentThreadId:identity.parentThreadId, childThreadId:child,
-        workspace:paths.canonical, taskNonce:existing.task_nonce,
-      }, {writer:true});
-      if (task) existing.registration = task.writer_registration;
-      existing.child_thread_id = child;
-      existing.state = "active";
-      existing.updated_at = new Date().toISOString();
-      await writeJsonAtomic(paths.lease, existing);
-      const writer = { ...existing, owner: undefined };
-      return task ? {task, writer} : writer;
+      if (existing.state !== "reserved" || existing.child_thread_id !== null || Object.hasOwn(existing,"registration")) {
+        throw new Error("This writer is already bound or its reservation is invalid");
+      }
+      const next = { ...existing, child_thread_id:child, state:"active", updated_at:new Date().toISOString() };
+      if (!registration) {
+        await writeJsonAtomic(paths.lease, next);
+        return { ...next, owner:undefined };
+      }
+      // Both locks cover validation, publication and registry commit. The
+      // workspace guard remains held during rollback if either write fails.
+      const publishWriter = async record => {
+        const number = record.writer_registration;
+        if (!Number.isSafeInteger(number) || number < 1) throw new Error("Invalid writer registration");
+        next.registration = number;
+        await writeJsonAtomic(paths.lease, next);
+      };
+      try {
+        const task = await new NativeTasks({stateDir:this.stateDir}).begin({
+          ...registration, parentThreadId:identity.parentThreadId, childThreadId:child,
+          workspace:paths.canonical, taskNonce:existing.task_nonce,
+        }, {publishWriter});
+        return {task, writer:{ ...next, owner:undefined }};
+      } catch (error) {
+        const current = await readJson(paths.lease);
+        if (isDeepStrictEqual(current, existing) || isDeepStrictEqual(current, next)) await unlink(paths.lease);
+        throw error;
+      }
     });
   }
 
-  async finish(identity, receipt) {
+  async finish(identity, receipt = {}) {
     return this._withWriter(identity, async (paths, existing, child) => {
       if (existing.state !== "active" || existing.child_thread_id !== child) {
         throw new Error("Only the active writer can finish this reservation");
       }
       // Nonces are deliberately stable. A later binding of the same child
       // requires its own receipt to distinguish old unversioned callbacks.
-      if ((existing.registration > 1 || receipt.registration !== undefined)
-          && String(existing.registration) !== String(receipt.registration)) {
+      if (!Number.isSafeInteger(existing.registration) || existing.registration < 1 ||
+          ((existing.registration > 1 || receipt.registration !== undefined)
+           && String(existing.registration) !== String(receipt.registration))) {
         throw new Error("Use --registration with writer.registration from the matching bind receipt");
       }
       const task = await new NativeTasks({stateDir:this.stateDir}).finish({
@@ -700,7 +812,8 @@ export class NativeWriterLease {
     const paths = await this._paths(workspace);
     return withFileLock(paths.guard, async () => {
       const existing = await readJson(paths.lease);
-      if (!existing || existing.owner !== owner || existing.task_nonce !== task) return false;
+      if (!existing || existing.version !== 2 || existing.workspace !== paths.canonical ||
+          existing.owner !== owner || existing.task_nonce !== task || Object.hasOwn(existing, "registration")) return false;
       await unlink(paths.lease).catch((error) => { if (error.code !== "ENOENT") throw error; });
       return true;
     });
@@ -739,6 +852,13 @@ async function main(argv) {
   const location = registryReadLocation(stateDir);
   if (location.redirected && !["who", "binding", "pool"].includes(command)) {
     throw new Error("Use the original Codex host context for this update. Refusing to create a private sandbox registry or lease.");
+  }
+  if (command === "reconcile-legacy") {
+    const result = await new NativeWriterLease({stateDir}).reconcileLegacy({
+      workspace,parentThreadId:parent,childThreadId:get("child"),
+    });
+    process.stdout.write(JSON.stringify(result)+"\n");
+    return;
   }
   if (command === "reserve") {
     const resolvedNonce = taskNonce || randomUUID();

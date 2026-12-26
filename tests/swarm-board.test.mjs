@@ -27,7 +27,8 @@ const read = (actor,id) => send(actor,{action:'read',...(id?{id}:{})});
 const assign = {action:'assign',id:'parser',assignee:'workstream_ict_worker',verifier:'workstream_ict_explorer',
   brief:'Fix parser RC35',scope:'Only parser, exclude auth',acceptance:'Run regression suite',writes:['src/parser']};
 const act = (who,action,revision,note) => send(who,{action,revision,id:assign.id,...(note?{note}:{})});
-const review = {child_thread_id:'r',reusable:true,host_turn_unconfirmed:false,last_turn_status:'completed'};
+const review = {child_thread_id:'r',reusable:true,host_turn_unconfirmed:false,last_turn_status:'completed',
+  source:'merged',turn_source:'host_index',task_name:'reviewer',slot:'explorer',task_nonce:'r-nonce'};
 try {
   const saved = await saveRouterSettings(settingsPath,settings);
   await writeFile(path.join(root,'project-workspaces.json'),JSON.stringify({ict:[old,workspace],cua:[cua,moved]}));
@@ -50,7 +51,12 @@ try {
   await assert.rejects(send('p',{...assign,writes:['..\\x']}),/relative/);
   await assert.rejects(send('p',{...assign,brief:'token=example-not-real'}),/credentials/);
   await assert.rejects(send('p',{...assign,depends_on:['self']}),/unknown/);
-  assert.equal((await send('p',assign)).revision,1);
+  const initial = {...assign,request_id:'parser-assign'};
+  assert.equal((await send('p',initial)).revision,1);
+  assert.equal((await send('p',initial)).replayed,true);
+  await assert.rejects(send('w',initial),/another actor/);
+  await assert.rejects(send('p',{...initial,brief:'Changed'}),/another actor/);
+  assert.equal((await read('p','parser')).task.receipts,undefined);
   await assert.rejects(send('p',assign),/already/);
   for (const bad of ['src','SRC\\parser','src/parser/file.js']) {
     await assert.rejects(send('p',{...assign,id:'overlap',writes:[bad]}),/Overlapping/);
@@ -68,6 +74,8 @@ try {
   await assert.rejects(act('p','cancel',1,'cancel'),/dependent/);
   await assert.rejects(act('r','start',1),/Actor/);
   assert.equal((await act('w','start',1)).state,'working');
+  assert.equal((await send('p',initial)).current_revision,2);
+  assert.equal((await read('p','parser')).task.history.length,2);
   await assert.rejects(act('w','submit',2),/evidence/);
   assert.equal((await act('w','submit',2,'Parser diff + 3 tests')).next,assign.verifier);
   await assert.rejects(act('w','verify',3,'self'),/Actor/);
@@ -133,10 +141,17 @@ try {
   await send('c',{workspace:cua,action:'submit',id:'parser',revision:2,note:'Finished existing task'});
   assert.equal((await send('p',{workspace:moved,action:'read'})).counts.in_review,1);
   assert.equal(await readFile(registry.file,'utf8'),original,'no dispatch, rebind or status changes');
-  const quiet = entries=>monitorState(entries,new Map([['reviewer',{id:'r'}]]),[{state:'in_review'}]);
+  const quiet = entries=>monitorState(entries,new Map([['reviewer',{id:'r',key:'key',slot:'explorer',nonce:'r-nonce'}]]),
+    [{state:'in_review',assignee:'reviewer',ownerKey:'key',verifier:'parent'}]);
   assert.equal(quiet([review]),'quiet_with_pending_work');
   assert.equal(quiet([{...review,host_turn_unconfirmed:true}]),'unconfirmed_or_active');
   assert.equal(quiet([review,{reusable:false}]),'unconfirmed_or_active');
+  assert.equal(quiet([review,{child_thread_id:'historical',source:'sqlite',reusable:false}]),'quiet_with_pending_work');
+  assert.equal(quiet([review,{child_thread_id:'writer',busy:true}]),'unconfirmed_or_active');
+  assert.equal(quiet([{...review,turn_source:'host_snapshot'}]),'unconfirmed_or_active');
+  assert.equal(quiet([{...review,last_turn_status:'interrupted'}]),'quiet_with_pending_work');
+  assert.equal(quiet([{...review,task_nonce:'new-nonce'}]),'unconfirmed_or_active');
+  assert.equal(quiet([review,review]),'unconfirmed_or_active');
   assert.equal(quiet([]),'unconfirmed_or_active');
   // Every open item must remain discoverable even when its id is unknown.
   const ids = Array.from({length:26},(_,i)=>'audit-'+i);

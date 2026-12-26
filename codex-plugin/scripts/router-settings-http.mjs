@@ -5,9 +5,28 @@ import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createInstalledPluginMcp} from './plugin-mcp.mjs';
+import {handleHook} from './route-hook.mjs';
 
 const router = 'codex-multimodel-subagent-router';
 const maxBodyBytes = 1024 * 1024;
+
+// The host invokes this hook directly. Do not advertise a fourth model tool.
+// Never forward a prompt, path to a config, tool arguments or an override.
+async function promptHook(msg) {
+  const args = msg.params.arguments;
+  const thread = msg.params._meta?.threadId;
+  if (typeof thread !== 'string' || !thread.trim() || args?.session_id !== thread
+      || args.hook_event_name !== 'UserPromptSubmit' || typeof args.turn_id !== 'string'
+      || !args.turn_id || typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd)) {
+    return {jsonrpc:'2.0',id:msg.id,error:{code:-32602,message:'Unconfirmed router hook context'}};
+  }
+  const {output} = await handleHook({input:{
+    hook_event_name:'UserPromptSubmit', session_id:thread, turn_id:args.turn_id,
+    cwd:args.cwd, model:args.model, agent_id:args.agent_id, agent_type:args.agent_type,
+  },overrideSessionId:thread});
+  return {jsonrpc:'2.0',id:msg.id,result:{structuredContent:output ?? {},
+    content:[{type:'text',text:JSON.stringify(output ?? {})}]}};
+}
 
 export function readTransportConfig(config) {
   const servers = config?.mcpServers;
@@ -79,7 +98,8 @@ export async function startSettingsHttp(config, mcp = createInstalledPluginMcp()
         return rpcError(res, 400, -32600, 'Invalid request');
       }
       if (!Object.hasOwn(msg, 'id')) return reply(res, 202);
-      const result = await mcp.handle(msg);
+      const result = msg.method === 'tools/call' && msg.params?.name === 'router_prompt_hook'
+        ? await promptHook(msg) : await mcp.handle(msg);
       return result ? reply(res, 200, result) : rpcError(res, 400, -32600, 'Invalid notification');
     } catch {
       if (!res.headersSent && !res.destroyed) rpcError(res, 500, -32603, 'Internal error');

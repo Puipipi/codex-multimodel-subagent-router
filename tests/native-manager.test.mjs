@@ -49,7 +49,9 @@ try {
   equal(resumed.state.port, first.state.port, "restart keeps the same stable port");
   equal(resumed.state.token, first.state.token, "restart keeps the same stable token and config endpoint");
   ok(resumed.started, "restart starts a fresh hidden process");
-  await stopGateway({ paths });
+  const stops = await Promise.all([stopGateway({paths}),stopGateway({paths})]);
+  equal(stops.filter(result => result.stopped).length, 1, "concurrent cleanup stops the gateway only once");
+  equal(stops.filter(result => result.reason === "not_running").length, 1, "later cleanup observes the completed shutdown");
   equal(healthyStatus.pid, first.state.pid, "status reports the PID verified by health");
   equal(healthyStatus.state_pid, first.state.pid, "status exposes the persisted state PID");
 

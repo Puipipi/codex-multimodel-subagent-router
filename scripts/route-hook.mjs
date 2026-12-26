@@ -81,6 +81,21 @@ function stateFileName(sessionId) {
   return `${createHash('sha256').update(sessionId).digest('hex')}.json`;
 }
 
+// followup_task has no effort field. Remember only the rejected turn digest per
+// parent and target, so a renamed spawn cannot silently downgrade on retry.
+function effortGuardFile(directory, parent, target) {
+  return path.join(directory, 'effort', stateFileName(JSON.stringify([parent,target.trim().replace(/^\/root\//,'')])));
+}
+
+async function rememberEffortConflict(directory, parent, turnKey, alloc) {
+  const names = new Set([alloc.existing_child_thread_id, alloc.existing_agent_path, alloc.reuse_workstream]
+    .filter(Boolean).map(name => name.replace(/^\/root\//,'')));
+  await mkdir(path.join(directory,'effort'), {recursive:true});
+  for (const name of names) {
+    await writeStateAtomic(effortGuardFile(directory,parent,name), {turnKey});
+  }
+}
+
 function trimReason(reason) {
   const text = typeof reason === 'string' ? reason.replace(/\s+/g, ' ').trim() : '';
   return text.length > MAX_REASON_LENGTH ? `${text.slice(0, MAX_REASON_LENGTH - 3)}...` : text;
@@ -118,7 +133,7 @@ export function buildNotification(route, at) {
 }
 
 export function buildDelegationReminder() {
-  return '小型常规工作优先由主会话完成；只在并行确有价值且执行器已选定时才考虑派发。需要派发时运行 node scripts/route.mjs --json（用当前已安装 Skill 的固定入口 ~/.codex/skills/codex-multimodel-subagent-router/scripts/route.mjs；Windows 用 USERPROFILE 下的该目录，勿沿用历史版本缓存绝对路径），并按 native_spawn 的精确执行器参数操作。职能角色与执行器分开：worker 负责修改/构建/测试，explorer 负责只读搜索/审阅；computer-use 只用于实际桌面/浏览器操作，先运行 route --task-kind computer-use 并遵守 computer-use skill。用 --slot 选择职能槽位，模型/provider/agent_type 仍按路由结果，不把 worker/explorer 当作模型。使用按项目和职责固定的 task_name workstream_<project>_<role>。开发版本、分支、目录和子任务变化只写在任务消息里。同一父会话和项目应续派给原职责代理，保留其 target 和登记；更换目录时核对项目映射和本轮权限。模型切换不会改变已有 child；Codex followup_task 只接受目标和消息，不能原地换模型。同 workstream 路由模型不一致时不要 spawn 替代者，先报告并让主会话明确选择。notLoaded 不代表已关闭。核对宿主最后一轮已结束、模型与权限一致后，对原目标续派一次；失败保留原始报错，不自动补建。多方协作使用 router_swarm_board，按原登记人分配范围、禁区和验收条件。原 worker 提交证据，独立 explorer 或主会话验收，返工回原人。无事等待，不轮询。问答、用户关闭/待命优先；child 不递归。';
+  return '小型常规工作优先由主会话完成；只在并行确有价值且执行器已选定时才考虑派发。需要派发时运行 node scripts/route.mjs --json（用当前已安装 Skill 的固定入口 ~/.codex/skills/codex-multimodel-subagent-router/scripts/route.mjs；Windows 用 USERPROFILE 下的该目录，勿沿用历史版本缓存绝对路径），并按 native_spawn 的精确执行器参数操作。职能角色与执行器分开：worker 负责修改/构建/测试，explorer 负责只读搜索/审阅；computer-use 只用于实际桌面/浏览器操作，先运行 route --task-kind computer-use 并遵守 computer-use skill。AI 自选强度只作偏好，续用原代理，不为此换人或询问。唯有用户明确指定子代理强度时用 --reasoning-effort，派发和续派的 message 以返回的 required_message_prefix 开头。强度不符或未核实就报告。用 --slot 选择职能槽位，模型/provider/agent_type 仍按路由结果，不把 worker/explorer 当作模型。使用按项目和职责固定的 task_name workstream_<project>_<role>。开发版本、分支、目录和子任务变化只写在任务消息里。同一父会话和项目应续派给原职责代理，保留其 target 和登记；更换目录时核对项目映射和本轮权限。模型切换不会改变已有 child；Codex followup_task 只接受目标和消息，不能原地换模型。同 workstream 路由模型不一致时不要 spawn 替代者，先报告并让主会话明确选择。notLoaded 不代表已关闭。核对宿主最后一轮已结束、模型与权限一致后，对原目标续派一次；失败保留原始报错，不自动补建。多方协作使用 router_swarm_board，写入带唯一 request_id。仅遇 Transport closed 时以同一会话执行固定入口 scripts/board-recovery.mjs，标准输入传看板 JSON，先读后核对原回执。按原登记人分配范围、禁区和验收条件。原 worker 提交证据，独立 explorer 或主会话验收，返工回原人。无事等待，不轮询。问答、用户关闭/待命优先；child 不递归。';
 }
 
 /**
@@ -317,6 +332,48 @@ export async function handleHook({
     return {output: null, reason: 'child_executor'};
   }
 
+  const turnId = typeof input?.turn_id === 'string' ? input.turn_id.trim() : '';
+  const turnKey = turnId ? createHash('sha256').update(turnId).digest('hex') : null;
+  const directory = resolveHookStateDir(hookStateDir);
+  const parent = recordedThreadId?.trim() || sessionId;
+  const handoff = typeof toolInput.message === 'string' ? toolInput.message.trimStart() : '';
+  const required = /^\[required-effort=([a-z][a-z0-9_-]{0,31})\](?:\s|$)/.exec(handoff)?.[1];
+  if (settings.enabled && /^\[required-effort/i.test(handoff) && !required) {
+    return denySpawn('invalid_effort_contract','请核对用户指定的推理强度标记。');
+  }
+  if (required && checkSpawn && (gatewaySelector || poolMod.normalizeReasoningEffort(toolInput.reasoning_effort) !== required)) {
+    return denySpawn('invalid_effort_contract','创建参数与用户要求的推理强度不符，不能自动降级或覆盖网关配置。');
+  }
+  if (required && nativeSnapshotChecked) {
+    // A direct follow-up can carry the explicit contract even without a prior
+    // spawn. Require a single live binding for this parent and project.
+    const mod = await loadSlotPoolModule();
+    const pool = await mod?.inspectSlotPool({parentThreadId:parent,workspace:input.cwd,
+      projectWorkspaces:settings.projectWorkspaces,stateDir:poolStateDir,includeSqlite}).catch(()=>null);
+    const target = toolInput.target.trim().replace(/^\/root\//,'');
+    const matches = pool?.entries.filter(e=>e.source !== 'sqlite' && (e.task_name === target || e.child_thread_id === target));
+    const entry = matches?.length === 1 && matches[0];
+    const actual = entry && !entry.retire_reason && entry.turn_source !== 'host_snapshot' && entry.reasoning_effort;
+    if (!actual || actual !== required) {
+      if (turnKey && entry) await rememberEffortConflict(directory,parent,turnKey,{
+        existing_child_thread_id:entry.child_thread_id,reuse_workstream:entry.task_name,
+      }).catch(()=>{});
+      return denySpawn('required_followup_effort_unavailable',
+        `原代理推理强度为 ${actual || '未核实'}，用户要求 ${required}。保留原代理，禁止自动降级或补建。`);
+    }
+  }
+  if (nativeSnapshotChecked && turnKey) {
+    try {
+      const file = effortGuardFile(directory, parent, toolInput.target);
+      if (JSON.parse(await readFile(file,'utf8')).turnKey === turnKey) {
+        return denySpawn('reasoning_effort_conflict_this_turn',
+          '[codex-multimodel-subagent-router] 本轮请求的推理强度与原代理不符或无法核实。followup_task 不能更改强度，已阻止自动回退。保留原代理，请主会话自行处理或说明限制。');
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') return denySpawn('effort_guard_unavailable','无法核对本轮推理强度冲突记录，暂不续派。');
+    }
+  }
+
   const { decideRoute } = await import('./route.mjs');
   const at = now instanceof Date ? now : new Date(now);
   if (!Number.isFinite(at.getTime())) throw new Error('Invalid hook clock');
@@ -363,12 +420,23 @@ export async function handleHook({
         role: typeof toolInput.agent_type === 'string' ? toolInput.agent_type : null,
         executor: laneExecutor,
         model: requestedModel,
+        reasoningEffort: required,
+        preferredEffort: required ? null : toolInput.reasoning_effort,
         profileId: route.profileId,
         stateDir: poolStateDir,
         now: at,
         includeSqlite,
       });
       if (!alloc) throw new Error('Missing slot allocation');
+      if (alloc.action === 'report_effort_switch_unavailable' || alloc.reason === 'reasoning_effort_unconfirmed') {
+        const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
+        const msg = `[codex-multimodel-subagent-router] 原代理 ${target} 的推理强度为 ${alloc.existing_reasoning_effort || '未核实'}，本次要求 ${alloc.requested_reasoning_effort}。followup_task 不能原地更改推理强度。保留原代理和上下文，禁止新建替代者或自动按旧强度续派。请主会话按要求自行完成或说明限制。`;
+        if (turnKey && parent) {
+          try { await rememberEffortConflict(directory, parent, turnKey, alloc); }
+          catch { return denySpawn('effort_guard_unavailable', msg + ' 本轮冲突记录未能保存。', route); }
+        }
+        return {...denySpawn(alloc.reason, msg, route), slotAllocation:alloc};
+      }
       if (alloc?.action === 'spawn_agent' && toolInput.task_name !== alloc.recommended_task_name) {
         const msg = '[codex-multimodel-subagent-router] Use the stable project and role task_name ' +
           alloc.recommended_task_name + '. Put the release, branch, directory, and task details in message.';
@@ -395,20 +463,18 @@ export async function handleHook({
         const heat = alloc.cache_hot ? '热缓存' : '暖上下文';
         const originalWorkstream = alloc.reuse_workstream || toolInput.task_name;
         const usage = Number.isInteger(alloc.completed_turns) ? `宿主已完成 ${alloc.completed_turns} 轮` : '实际轮数待宿主核实';
-        const msg = alloc.cross_workstream_reuse
+        const reuse = alloc.cross_workstream_reuse
           ? `[codex-multimodel-subagent-router] 已阻止为新标签 ${toolInput.task_name || '(未命名)'} 创建额外子代理。同一父会话已有兼容的空闲 ${requestedSlot} 子代理 ${target}，原 workstream 为 ${originalWorkstream}（${alloc.existing_model || requestedModel || 'same'}，${heat}，${usage}）。确认宿主目标空闲且权限匹配后，对原 target 使用 followup_task，仅发送任务增量（含开发版本和实际工作目录）并保留原 workstream 与登记。`
           : `[codex-multimodel-subagent-router] 已阻止为同 workstream 重复创建子代理。当前工作区的 ${requestedSlot} 工作线 ${toolInput.task_name} 已有可复用子代理 ${target}（${alloc.model || 'same'}，${heat}，${usage}）。确认原生宿主中的目标空闲、可续用且权限匹配后，使用 followup_task 并只发送任务增量。需要并行或更换职责时，请先向主会话说明并使用独立工作线。`;
+        const msg = alloc.preferred_reasoning_effort && alloc.preferred_reasoning_effort !== alloc.existing_reasoning_effort
+          ? reuse + ` 本次强度是建议。沿用原代理的强度（${alloc.existing_reasoning_effort || '未核实'}），由主会话补充审查。用户明确要求时须用 --reasoning-effort 核验。`
+          : reuse;
         return {
-          output: {
-            hookSpecificOutput: {
-              hookEventName: event,
-              additionalContext: msg,
-              permissionDecision: 'deny', permissionDecisionReason: msg,
-            },
-          },
-          route,
-          slotAllocation: alloc,
-          reason: alloc.cross_workstream_reuse ? 'compatible_chat_pool_reuse_required' : 'same_workstream_reuse_required',
+          output: {hookSpecificOutput: {
+            hookEventName:event, additionalContext:msg, permissionDecision:'deny', permissionDecisionReason:msg,
+          }},
+          route, slotAllocation:alloc,
+          reason:alloc.cross_workstream_reuse ? 'compatible_chat_pool_reuse_required' : 'same_workstream_reuse_required',
         };
       }
       if (alloc?.action === 'report_model_switch_unavailable') {
@@ -436,7 +502,9 @@ export async function handleHook({
           }}};
         }
         const target = alloc.existing_agent_path || alloc.existing_child_thread_id;
-        const msg = alloc.reason === 'host_turn_unconfirmed'
+        const msg = alloc.reason === 'legacy_identity_unconfirmed'
+          ? '[codex-multimodel-subagent-router] 旧登记使用了代理路径。请由原主会话核对真实线程 ID，并按 reconcile-legacy 流程处理。禁止以路径绑定写入或新开替代代理。'
+          : alloc.reason === 'host_turn_unconfirmed'
           ? `[codex-multimodel-subagent-router] 核对 ${target} 的最后一轮 ${alloc.last_turn_id}。索引可能滞后，确认该轮已结束、归属和权限匹配后才续派原代理。notLoaded 不代表已关闭，禁止自动补建。`
           : alloc.reason === 'historical_workstream_unconfirmed'
           ? '[codex-multimodel-subagent-router] 宿主已有该职责的子代理记录。先核对其身份并补登记，再续派原代理。'
@@ -516,12 +584,9 @@ export async function handleHook({
   const key = notificationKey(route);
   // Persist a digest rather than the raw host turn identifier. No synthetic
   // turn IDs: legacy PreToolUse events must not each become a new turn.
-  const turnId = typeof input?.turn_id === 'string' ? input.turn_id.trim() : '';
-  const turnKey = turnId ? createHash('sha256').update(turnId).digest('hex') : null;
   const needsReminder = state => route.executor !== 'off'
     && (turnKey ? state?.lastReminderTurnKey !== turnKey : !state);
   const needsNotice = state => state?.lastNotifiedKey !== key || needsReminder(state);
-  const directory = resolveHookStateDir(hookStateDir);
   await mkdir(directory, { recursive: true });
   const file = path.join(directory, stateFileName(sessionId));
 

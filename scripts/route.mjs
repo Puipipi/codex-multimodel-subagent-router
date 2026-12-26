@@ -149,7 +149,7 @@ async function writeOverride(sessionId, executor, stateDir) {
 
 export async function decideRoute({
   at = new Date(), taskKind = 'generic', taskText, cacheState = null, slot, workspace, workstream, executor, setSessionExecutor, mainModel, trustedMainModel = mainModel,
-  explicitMainModel, currentModelThreadId, guardStatus,
+  explicitMainModel, currentModelThreadId, guardStatus, reasoningEffort, preferredEffort,
   resetSession = false, sessionId, stateDir, poolStateDir, includeSqlite = true, routerSettings, settingsPath,
   readNativeModels = readNativeModelOptions, currentModelResolver = resolveCurrentMainModel,
   readGuardStatus = readUpgradeGuardStatus, resolveLunaForSpawn = false,
@@ -275,6 +275,14 @@ export async function decideRoute({
     const catalog = await readNativeModels();
     nativeSpawn.model = resolveLunaModel(trustedMainModel || explicitMainModel, catalog.map(item => item.value));
   }
+  if (reasoningEffort != null && preferredEffort != null) throw new Error('Choose either required or preferred effort');
+  if (reasoningEffort != null || preferredEffort != null) {
+    const {normalizeReasoningEffort} = await import('./native-slot-pool.mjs');
+    const effort = normalizeReasoningEffort(reasoningEffort ?? preferredEffort);
+    if (!effort) throw new Error('Invalid --reasoning-effort');
+    if (nativeSpawn.agent_type && reasoningEffort != null) throw new Error('--reasoning-effort cannot override a gateway profile');
+    if (!nativeSpawn.agent_type) nativeSpawn.reasoning_effort = effort;
+  }
   let slotAllocation;
   if (slot !== undefined) {
     const { resolveSlotAllocation } = await import('./native-slot-pool.mjs');
@@ -287,6 +295,8 @@ export async function decideRoute({
       slot,
       executor: resolved.executor,
       model: nativeSpawn.model || nativeSpawn.resolved_model || null,
+      reasoningEffort,
+      preferredEffort: preferredEffort != null ? nativeSpawn.reasoning_effort : undefined,
       profileId: resolved.profileId,
       stateDir: poolStateDir,
       now: instant,
@@ -305,25 +315,30 @@ export async function decideRoute({
   return {
     ...result,
     native_spawn: nativeSpawn,
+    ...(reasoningEffort != null ? {required_message_prefix:'[required-effort='+nativeSpawn.reasoning_effort+'] '} : {}),
     ...(slotAllocation ? { slot_allocation: slotAllocation } : {}),
     ...(delegation ? { delegation } : {}),
   };
 }
 
 function usage() {
-  return `Usage: node scripts/route.mjs [options]\n\nOptions:\n  --task-kind KIND                generic (default) or computer-use\n  --task-text TEXT                Optional task description for narrow/specialist delegation hints\n  --slot SLOT                     Optional persistent pool slot: worker, explorer, or computer-use\n  --workspace PATH                Absolute workspace path for slot pool matching\n  --roster                        List workstreams for the current parent and absolute --workspace\n  --workstream ID                 Stable workstream_<id>, also used as the child task name\n  --at ISO_DATE                    Evaluate a test or supplied instant\n  --executor SELECTOR             One-task override: luna, deepseek, same, native:<slug>, profile ID, or alias\n  --main-model MODEL               Explicit fallback; live chat metadata takes precedence\n  --session ID                     Chat-specific state key (not a prompt or secret)\n  --set-session-executor SELECTOR  luna, deepseek, same, native:<slug>, profile ID/alias, or auto\n  --settings PATH                  Router settings JSON (default: plugin LocalAppData path)\n  --reset-session                  Clear this chat's sticky override\n  --state-dir PATH                 State root (tests only; default is per-user LocalAppData)\n  --json                           Print one JSON result\n`;
+  return `Usage: node scripts/route.mjs [options]\n\nOptions:\n  --task-kind KIND                generic (default) or computer-use\n  --task-text TEXT                Optional task description for narrow/specialist delegation hints\n  --slot SLOT                     Optional persistent pool slot: worker, explorer, or computer-use\n  --workspace PATH                Absolute workspace path for slot pool matching\n  --roster                        List workstreams for the current parent and absolute --workspace\n  --host-turn-stdin               Compare one direct host result with --roster (advisory only)\n  --workstream ID                 Stable workstream_<id>, also used as the child task name\n  --preferred-effort LEVEL         AI preference for a new child, reuse keeps its original setting\n  --reasoning-effort LEVEL         Require an exact native child effort for this request\n  --at ISO_DATE                    Evaluate a test or supplied instant\n  --executor SELECTOR             One-task override: luna, deepseek, same, native:<slug>, profile ID, or alias\n  --main-model MODEL               Explicit fallback; live chat metadata takes precedence\n  --session ID                     Chat-specific state key (not a prompt or secret)\n  --set-session-executor SELECTOR  luna, deepseek, same, native:<slug>, profile ID/alias, or auto\n  --settings PATH                  Router settings JSON (default: plugin LocalAppData path)\n  --reset-session                  Clear this chat's sticky override\n  --state-dir PATH                 State root (tests only; default is per-user LocalAppData)\n  --json                           Print one JSON result\n`;
 }
 
 async function main(argv) {
   const options = {};
   let json = false;
   let roster = false;
+  let compareTurn = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--json') { json = true; continue; }
     if (arg === '--roster') { roster = true; continue; }
+    if (arg === '--host-turn-stdin') { compareTurn = true; continue; }
     if (arg === '--help' || arg === '-h') { process.stdout.write(usage()); return; }
     const fields = {
+      '--reasoning-effort': 'reasoningEffort',
+      '--preferred-effort': 'preferredEffort',
       '--at': 'at', '--task-kind': 'taskKind', '--task-text': 'taskText', '--slot': 'slot', '--workspace': 'workspace', '--workstream': 'workstream', '--executor': 'executor', '--main-model': 'explicitMainModel',
       '--session': 'sessionId', '--set-session-executor': 'setSessionExecutor',
       '--state-dir': 'stateDir', '--settings': 'settingsPath',
@@ -333,14 +348,26 @@ async function main(argv) {
     if (!fields[arg] || value === undefined || value.startsWith('--') || !value.trim()) throw new Error(`Unknown option or missing value: ${arg}`);
     options[fields[arg]] = argv[++i];
   }
+  if (compareTurn && !roster) throw new Error('--host-turn-stdin requires --roster');
   if (roster) {
     if (Object.keys(options).some(key => key !== 'workspace')) {
-      throw new Error('--roster accepts only --workspace and --json; the parent comes from the host environment');
+      throw new Error('--roster accepts only --workspace, --json and --host-turn-stdin. The parent comes from the host environment');
     }
-    const { inspectWorkstreamRoster } = await import('./native-slot-pool.mjs');
+    const { inspectWorkstreamRoster, compareHostTurn } = await import('./native-slot-pool.mjs');
     const parentThreadId = trustedCurrentThreadId();
     const { projectWorkspaces, computerUseExecutor } = await loadRouterSettings(options.settingsPath);
     const result = await inspectWorkstreamRoster({ parentThreadId, workspace: options.workspace, projectWorkspaces });
+    if (compareTurn) {
+      let input = '';
+      process.stdin.setEncoding('utf8');
+      for await (const chunk of process.stdin) {
+        input += chunk;
+        if (input.length > 65536) throw new Error('Use a minimal native turn receipt without outputs');
+      }
+      let receipt;
+      try { receipt = JSON.parse(input); } catch { throw new Error('Invalid native turn receipt'); }
+      result.host_comparison = compareHostTurn(result,receipt);
+    }
     if (computerUseExecutor === 'off') {
       for (const entry of result.entries) {
         if (entry.slot === 'computer-use') entry.dispatch_disabled = true;

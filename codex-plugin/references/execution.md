@@ -89,6 +89,28 @@ cannot establish how many runs completed. An incomplete index or a latest
 turn without a verified end requires a direct host check. Use the latest
 child turn ID. A late result for an earlier turn cannot end the newer run.
 These reads never complete a task or release a writer lease.
+
+When the host has migrated a child to paginated storage, a missing legacy
+file can be reconciled from the latest bounded turn, matching items and a
+current projection revision. A present file still has to match its indexed
+length. For a conflicting inProgress index, read the original child's latest
+turn once with codex_app.read_thread (turnLimit 1, no cursor, no outputs).
+Pass only thread.id, thread.status and the single turns[].id and status as
+JSON on stdin to the roster command with `--host-turn-stdin`. The comparison
+reports both statuses for the same child and turn. It is advisory. Verify
+the original host result independently. A timeout, notLoaded or pasted
+receipt cannot unlock a worker or authorize a replacement.
+
+For a path-keyed legacy worker or an unversioned active lease left after
+completion, use the original parent and original workspace. Inspect the
+actual native child ID first. Run
+`node scripts/native-state.mjs reconcile-legacy --child <thread-id> --workspace <absolute-path>`
+only for that worker. It checks unique host identity, completed turn, original
+registration, nonce, pending dispatches and fences under the workspace and
+registry locks. It preserves the registration count and retires only an
+exactly matching legacy lease. If blocked, inspect the original records.
+Never delete a lease by hand. Then use the normal reserve and bind sequence.
+
 Use the existing `--slot` and `--workstream` route to make the dispatch decision.
 Give the first assignee the task scope and observable acceptance criteria.
 Batch small edits of the same kind with compatible ownership. For material
@@ -185,6 +207,18 @@ who owns the write scope, and the expected evidence. For parallel work, assign
 non-overlapping write scopes and have reviewers return findings to the original
 owner. An unrelated label does not justify creating a new child.
 
+Choose native effort automatically. Use `--preferred-effort LEVEL` for an AI preference on a new spawn. Retain the original binding and effort on reuse and add parent review if needed. Never ask the user to select every effort. Only when the user explicitly requires a particular child effort, pass `--reasoning-effort LEVEL`
+to the slot query. Prepend the returned `required_message_prefix` to the English message on either dispatch path. The host does not indicate who chose a spawn effort. A bare effort is a preference. Use the returned `reasoning_effort` on an approved new spawn.
+Only a matching effort from the current host inventory qualifies for reuse.
+The roster may display a cached value for diagnostics. If the effort differs or
+cannot be confirmed, report the limitation and keep the original binding.
+Do not send the task at the old effort or create a replacement. Without an
+explicit child effort, keep the existing setting. A parent effort is not a
+child override. The v2 follow-up tool takes only a target and a message.
+After a rejected effort request the hook also denies follow-up to that target
+in the same host turn. This additional check needs a host turn ID and a
+preceding spawn conflict. A standalone follow-up with the required prefix is checked directly. Without that prefix the host supplies no desired effort on follow-up.
+
 For native subagents, `task_name` must use only lowercase ASCII letters,
 digits, and underscores. Do not use hyphens in `task_name`; profile IDs,
 models, and aliases are separate fields and may retain their own valid syntax.
@@ -232,6 +266,15 @@ required. A delayed receipt cannot finish the newer binding. Registration
 numbers track writer bindings only and impose no reuse limit. Confirm the
 actual host run before finishing. A wait timeout or an interrupt request
 cannot establish completion. Use `complete` only for non-writer tasks.
+
+Bind once per writer run. A duplicate bind cannot advance an active
+registration. If an owned bind fails before commit, check the reservation
+and reserve again with the original nonce before retrying. A new nonce
+cannot reassign an existing child. Recovery of an old conflicting lease
+requires the same parent, canonical workspace and completed worker, its
+original nonce, no active registration, no conflicting dispatch, and
+valid reopen authority. Age alone never frees a lease. Only a matching
+finish can release a registered writer.
 
 For API or DeepSeek agents, preserve the generated executor role. Use the
 stable `_explorer` suffix for read-only work and `_worker` for implementation.
@@ -285,9 +328,12 @@ $taskNonce = [guid]::NewGuid().ToString()
 node .\scripts\native-agent.mjs --executor <profileId> --task-nonce $taskNonce --json
 node .\scripts\native-state.mjs reserve --workspace (Get-Location).Path --task-nonce $taskNonce --model <exact-model>
 # spawn_agent with task_name, agent_type, fork_turns:none, message; omit model
-node .\scripts\native-state.mjs bind --workspace (Get-Location).Path --task-nonce $taskNonce `
+$bound = node .\scripts\native-state.mjs bind --workspace (Get-Location).Path --task-nonce $taskNonce `
   --child CHILD_THREAD_ID --model <exact-model> --executor api `
-  --profile-id <24hex> --role native_api_<24hex> --provider-id api-native-<24hex>
+  --profile-id <24hex> --role native_api_<24hex> --provider-id api-native-<24hex> --slot worker | ConvertFrom-Json
+# Only after the corresponding native run has ended
+node .\scripts\native-state.mjs finish --workspace (Get-Location).Path --task-nonce $taskNonce `
+  --child CHILD_THREAD_ID --registration $bound.writer.registration
 ```
 
 For a read-only API child, gate first, then record the actual child without

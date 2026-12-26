@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { rmSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -113,6 +112,23 @@ async function waitForHealth(paths, timeoutMs) {
   }
 }
 
+// The server also unlinks its state on shutdown. Windows may briefly report
+// delete-pending as EPERM. Never retry against a replacement gateway.
+async function removeOwnedState(paths, state) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const live = JSON.parse(await readFile(paths.state, "utf8"));
+      if (live.pid !== state.pid || live.token !== state.token || live.port !== state.port) return;
+      await unlink(paths.state);
+      return;
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      if (attempt >= 5 || !["EPERM", "EACCES", "EBUSY"].includes(error.code)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+    }
+  }
+}
+
 async function prepareGatewayIdentityUnlocked(paths) {
   const current = await readGatewayState(paths);
   if (current) {
@@ -132,7 +148,7 @@ async function prepareGatewayIdentityUnlocked(paths) {
     if (isAlive(current.pid)) {
       throw new Error(`Native gateway state exists for a live PID ${current.pid} but health failed; refusing to replace its identity. Inspect ${paths.log}.`);
     }
-    rmSync(paths.state, { force: true });
+    await removeOwnedState(paths, current);
   }
 
   let identity = await readGatewayIdentity(paths);
@@ -181,6 +197,10 @@ export async function ensureGateway({ paths = gatewayPaths(), spawnImpl = spawn,
 }
 
 export async function stopGateway({ paths = gatewayPaths() } = {}) {
+  return withFileLock(paths.lock, () => stopGatewayUnlocked(paths), { timeoutMs: 30_000 });
+}
+
+async function stopGatewayUnlocked(paths) {
   const state = await readGatewayState(paths);
   if (!state) return { stopped: false, reason: "not_running" };
   const health = await gatewayHealth(state);
@@ -188,7 +208,7 @@ export async function stopGateway({ paths = gatewayPaths() } = {}) {
   if (status === "mismatch") return { stopped: false, reason: "pid_mismatch", state_pid: state.pid, live_pid: health.pid };
   if (status === "unverified") return { stopped: false, reason: "pid_unverified", state_pid: state.pid };
   if (status === "unreachable" && !isAlive(state.pid)) {
-    rmSync(paths.state, { force: true });
+    await removeOwnedState(paths, state);
     return { stopped: false, reason: "stale_state_removed" };
   }
   if (status === "unreachable") return { stopped: false, reason: "health_unreachable", state_pid: state.pid };
@@ -202,8 +222,7 @@ export async function stopGateway({ paths = gatewayPaths() } = {}) {
   while (Date.now() < deadline) {
     const currentHealth = await gatewayHealth(state);
     if (pidStatus(state, currentHealth) !== "match") {
-      const current = await readGatewayState(paths);
-      if (current?.token === state.token && current?.pid === state.pid) rmSync(paths.state, { force: true });
+      await removeOwnedState(paths, state);
       return { stopped: true, pid: state.pid };
     }
     await new Promise((resolve) => setTimeout(resolve, 150));

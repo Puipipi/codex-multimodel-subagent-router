@@ -143,6 +143,19 @@ export function createInstalledPluginMcp() {
   });
 }
 
+export function watchHost(parent, {alive = pid=>process.kill(pid,0), shutdown, interval = 5000} = {}) {
+  if (!Number.isInteger(parent) || parent <= 1) return;
+  const timer = setInterval(()=>{
+    try { alive(parent); }
+    catch (error) {
+      // Access denial is not evidence of parent death.
+      if (error.code === 'ESRCH') { clearInterval(timer); shutdown(); }
+    }
+  },interval);
+  timer.unref();
+  return timer;
+}
+
 async function main() {
   const server = createInstalledPluginMcp();
   const write = value => process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -162,10 +175,20 @@ async function main() {
       if (message?.id !== undefined) write(jsonRpcError(message.id, -32603, error.message));
     });
   });
-  lines.on('close', () => {
-    // Keep an abandoned settings request from holding the plugin open.
+  let closing = false;
+  function shutdown() {
+    if (closing) return;
+    closing = true;
+    clearInterval(watch);
+    lines.close();
+    process.stdin.destroy();
+    // Bound the grace period for an in-flight settings operation.
     setTimeout(() => process.exit(0), 5000).unref();
-  });
+  }
+  const watch = watchHost(process.ppid,{shutdown});
+  lines.on('close',shutdown);
+  process.stdin.on('error',shutdown);
+  process.stdout.on('error',shutdown);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

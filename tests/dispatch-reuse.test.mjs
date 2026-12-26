@@ -52,6 +52,23 @@ async function fixture(t) {
   return {stateDir,workspace,tasks,enroll,run,cli,catalog,plan};
 }
 
+test('explicit child effort is never inferred from a parent or a registration without host evidence',async t=>{
+  const f = await fixture(t);
+  const options = {workstream:worker.task_name,reasoningEffort:'ultra'};
+  const first = await f.plan(options);
+  assert.equal(first.slot_allocation.action,'spawn_agent');
+  assert.equal(first.native_spawn.reasoning_effort,'ultra');
+  await assert.rejects(f.plan({...options,reasoningEffort:'  '}),/Invalid --reasoning-effort/);
+  await f.enroll('original','worker',luna,worker.task_name);
+  assert.equal((await f.plan(options)).slot_allocation.reason,'reasoning_effort_unconfirmed');
+  assert.equal((await f.plan({workstream:worker.task_name})).slot_allocation.reuse_child_thread_id,'original');
+  const blocked = await f.run(fixed,{...worker,model:luna,reasoning_effort:'ultra',message:'[required-effort=ultra] Inspect.'});
+  assert.equal(blocked.reason,'reasoning_effort_unconfirmed');
+  assert.equal(blocked.output.hookSpecificOutput.permissionDecision,'deny');
+  assert.match(blocked.output.hookSpecificOutput.permissionDecisionReason,/未核实.*ultra/);
+  assert.notEqual((await f.run(fixed,{target:'original'},null,'followup_task')).output?.hookSpecificOutput.permissionDecision,'deny');
+});
+
 test('a legacy registration with no nonce needs confirmation even under a new version label',async t=>{
   const f = await fixture(t);
   const identity = {parentThreadId:parent,childThreadId:'legacy'};

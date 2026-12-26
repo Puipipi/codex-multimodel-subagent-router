@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { apiProfileBaseUrl, composeApiConfig, renderApiArtifacts } from "../scripts/native-api-artifacts.mjs";
+import { apiProfileBaseUrl, composeApiConfig, renderApiArtifacts, resolveApiModelInstructions } from "../scripts/native-api-artifacts.mjs";
 import { createApiProfile } from "../scripts/native-api-settings.mjs";
 
 const CODEX = process.env.CODEX_CLI_PATH || "codex";
@@ -140,6 +140,7 @@ try {
   const agents = path.join(codexHome, "agents");
   const artifacts = renderApiArtifacts(profile, {
     codexHome,
+    modelInstructions: resolveApiModelInstructions(JSON.parse(readFileSync(sourceCache, "utf8"))),
     baseUrl: apiProfileBaseUrl(gatewayBaseUrl, profile.profileId),
   });
   rolePath = artifacts.rolePath;
@@ -147,6 +148,7 @@ try {
   mkdirSync(agents, { recursive: true });
   mkdirSync(cwd, { recursive: true });
   copyFileSync(sourceCache, path.join(codexHome, "models_cache.json"));
+  writeFileSync(artifacts.catalogPath, artifacts.catalogBytes);
   writeFileSync(rolePath, artifacts.roleBytes);
   const configText = composeApiConfig([
     'model = "gpt-6.1-sol"',

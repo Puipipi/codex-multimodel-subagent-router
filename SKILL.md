@@ -19,7 +19,7 @@ node (Join-Path $env:USERPROFILE '.codex/skills/codex-multimodel-subagent-router
 
 涉及 Windows/浏览器实际交互的委派，先运行 `node scripts/route.mjs --task-kind computer-use --json`，按返回的精确 `native_spawn` 派发普通原生 child；该 child 仍遵守 computer-use skill 和用户权限。`computerUseExecutor` 默认 `inherit`，沿用常规路由。选 `off` 后，专用电脑操作子代理不再新建或续派，不能通过一次性覆盖或改名绕过。已在执行的任务可收尾。遵守现有桌面权限，目录可选不代表已验收。
 
-多方协作按 [共享看板流程](docs/router-settings-mcp.md) 使用 `router_swarm_board`。主会话先读当前项目，按登记工作线给原执行者分配简报、范围、禁区、依赖和完成条件。验收交给独立的原 `explorer` 或主会话，核对改动和测试证据，返工退回原负责人。看板任务名与版本不改变 `task_name`。协调、监看、摘要由主会话和看板承担，不另开代理。小任务直接处理，空闲不轮询。
+多方协作按 [共享看板流程](docs/router-settings-mcp.md) 使用 `router_swarm_board`。每次写操作带唯一 `request_id`。仅在连接中断时，在当前聊天通过标准输入把相同的看板参数 JSON 传给固定入口的 `node scripts/board-recovery.mjs`，先 read 原任务，核对已提交的修订。如需恢复回执，只重放同一请求编号和原参数。权限拒绝不走恢复入口，不代填会话 ID。主会话先读当前项目，按登记工作线给原执行者分配简报、范围、禁区、依赖和完成条件。验收交给独立的原 `explorer` 或主会话，核对改动和测试证据，返工退回原负责人。看板任务名与版本不改变 `task_name`。协调、监看、摘要由主会话和看板承担，不另开代理。小任务直接处理，空闲不轮询。
 
 准备派发且不确定已有子代理时，先运行 `node scripts/route.mjs --roster --workspace <absolute-path> --json`。同一会话优先续派给同项目、同职责、同执行器和同模型的已有代理，跨目标也可以沿用原工作线。用 `--slot` 和 `--workstream` 解析本轮派发。首派说明责任范围与验收证据，同类小改合并，高风险改动的独立验收发现交回原负责人。每会话的新建预算在设置面板单独配置。预算用完后，符合原有权限检查的续派仍可进行。
 
@@ -28,6 +28,10 @@ node (Join-Path $env:USERPROFILE '.codex/skills/codex-multimodel-subagent-router
 ## 五个不变量
 
 Windows 沙箱可以只读核对宿主已有登记，登记和写租约更新仍由原宿主完成。区分登记次数和宿主完成轮数。若 `host_inventory_unavailable` 或 `host_turn_unconfirmed`，在原宿主核对目标和最新轮次。`notLoaded` 本身不表示关闭。仅在最新轮次已结束、归属、权限、模型和租约均匹配时，向原目标续派一次实际任务。失败保留原始报错，不自动重试或新建。
+
+历史索引与原生回执冲突时，用 `--roster --host-turn-stdin` 对照同一子代理和轮次。若发现 `reconcile_legacy_identity` 或已完成的旧写入租约，按[原主会话核验流程](references/execution.md)处理。只读查询不会重写登记或释放租约。
+
+AI 按任务复杂度决定新建代理的推理强度，常规任务沿用默认值即可。AI 的偏好可用 `--preferred-effort <level>`，复用时保留原强度，由主会话补充审查，不逐项询问用户。只有用户明确指定原生子代理的推理强度时，在路由查询中加入 `--reasoning-effort <level>`。用户硬性要求对应的首次派发和续派均须把路由返回的 `required_message_prefix` 放在英文 message 开头，用户无需填写标记。核对原目标的当前强度，不能用主会话强度或旧快照代替。强度不符或未核实时保留原代理，报告限制，禁止自动降级续派或补建。未指定强度时沿用原代理的设置。
 
 对需复用的原生 `explorer` 和 `computer-use`，创建后用 `native-state.mjs record-native --slot <explorer|computer-use>` 登记宿主确认的 child ID 和工作线，不占写租约。宿主确认完成后调用 `complete`，下一轮用 `followup_task` 继续原子代理。具体参数见执行契约。
 

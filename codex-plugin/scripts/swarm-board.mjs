@@ -11,10 +11,11 @@ const label = {type:'string', pattern:'^[a-z][a-z0-9_-]{0,63}$'};
 const line = {type:'string', minLength:1, maxLength:640};
 export const SWARM_TOOL = {
   name:'router_swarm_board', title:'协作看板',
-  description:'Shared project board for registered siblings. Read first. Parent assigns an id, brief, scope, acceptance and assignee (registered workstream), verifier (explorer workstream or parent). Owner starts, blocks or submits with evidence. Only verifier requests changes or verifies with evidence. Use current revision for updates. Notes may @mention members. No dispatch, permissions or wake-ups. English, no secrets.',
+  description:'Shared project board for registered siblings. Read first. Parent assigns an id, brief, scope, acceptance and assignee (registered workstream), verifier (explorer workstream or parent). Owner starts, blocks or submits with evidence. Only verifier requests changes or verifies with evidence. Use current revision and a unique request_id per write. On lost acknowledgement read the task before replaying the identical request_id and arguments. On Transport closed use board-recovery.mjs in this same thread. Notes may @mention members. No dispatch, permissions or wake-ups. English, no secrets.',
   inputSchema:{type:'object', required:['action','workspace'], additionalProperties:false, properties:{
     action:{type:'string',enum:actions}, workspace:{type:'string',description:'Absolute project workspace'},
     id:label, revision:{type:'integer',minimum:1}, assignee:{type:'string'}, verifier:{type:'string'},
+    request_id:{...label,description:'Stable unique ID per task mutation. Reuse the same ID and arguments only to recover a lost acknowledgement.'},
     offset:{type:'integer',minimum:0,description:'For read without id, pass next_offset to list the next page of open tasks.'},
     brief:line, scope:line, acceptance:line, note:line,
     writes:{type:'array',maxItems:24,items:{type:'string'},description:'Owned relative paths for worker edits. Omit for read-only work.'},
@@ -69,7 +70,7 @@ async function membersFor(registry, thread, project, projects) {
         || !normalizePathForMatch(task.workspace) || projectKey(task.workspace,projects) !== project) continue;
     const slot = inferSlot({explicitSlot:task.slot,taskName:task.task_name,model:task.model});
     // A workstream label alone must never let a second child inherit an assignment.
-    members.set(task.task_name, members.has(task.task_name) ? null : {slot,key:binding(task),id});
+    members.set(task.task_name, members.has(task.task_name) ? null : {slot,key:binding(task),id,nonce:task.task_nonce});
   }
   if (self && members.get(self.task_name)?.id !== thread) throw new Error('Caller has no active registration for this project');
   return {owner,actor:self ? self.task_name : 'parent',members};
@@ -115,11 +116,26 @@ export async function boardReminder({stateDir,parentThreadId,workspace,projectWo
 
 // Observation only. Silence, wait receipts and a stale registration cannot prove idle.
 export function monitorState(entries, members, tasks) {
-  if (!tasks.some(t => !terminal(t))) return 'complete';
-  if (!entries?.length || !members.size || [...members.values()].some(m => !m ||
-    !entries.some(e => e.child_thread_id === m.id && e.reusable && e.last_turn_status === 'completed' && e.host_turn_unconfirmed === false))) return 'unconfirmed_or_active';
-  return entries.every(e => e.reusable && e.last_turn_status === 'completed' && e.host_turn_unconfirmed === false)
-    ? 'quiet_with_pending_work' : 'unconfirmed_or_active';
+  const pending = tasks.filter(t => !terminal(t));
+  if (!pending.length) return 'complete';
+  const unknown = 'unconfirmed_or_active';
+  if (!entries?.length || entries.some(e => !e.child_thread_id || e.busy ||
+      (e.source === 'merged' && e.turn_source === 'host_index' &&
+        e.turn_evidence === 'rollout_file' && e.last_turn_status === 'inProgress'))) return unknown;
+  // Only a bound participant can hold up its assignment. An old, unrelated
+  // history row has no board authority. Never count the parent as a child.
+  const confirmed = (name,key) => {
+    const member = members.get(name);
+    if (!key || !member || member.key !== key) return false;
+    const matches = entries.filter(e => e.child_thread_id === member.id);
+    const entry = matches[0];
+    return matches.length === 1 && entry.source === 'merged' && entry.task_name === name &&
+      entry.task_nonce === member.nonce && entry.slot === member.slot &&
+      entry.reusable && entry.turn_source === 'host_index' && entry.host_turn_unconfirmed === false &&
+      ['completed','interrupted'].includes(entry.last_turn_status);
+  };
+  return pending.every(t => confirmed(t.assignee,t.ownerKey) &&
+    (t.verifier === 'parent' || confirmed(t.verifier,t.reviewKey))) ? 'quiet_with_pending_work' : unknown;
 }
 
 function assign(args, board, team, settings) {
@@ -184,7 +200,7 @@ function update(task, args, team, board, settings) {
   throw new Error('Actor or task state does not permit this action');
 }
 function visible(task) {
-  const {ownerKey,reviewKey,archivedEvidence,...view} = task;
+  const {ownerKey,reviewKey,archivedEvidence,receipts,...view} = task;
   return {...view,evidence:evidenceFor(task),next:current(task)};
 }
 export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
@@ -193,6 +209,8 @@ export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
   const allowed = ['action','workspace','id',...(action === 'assign'
     ? ['brief','scope','acceptance','assignee','verifier','writes','depends_on']
     : action === 'read' ? ['offset'] : ['revision','note'])];
+  if (action !== 'read') allowed.push('request_id');
+  if (args.request_id !== undefined && !validId(args.request_id)) throw new Error('Invalid board request_id');
   if (Object.keys(args).some(k => !allowed.includes(k))) throw new Error('Unexpected board argument');
   if (args.offset !== undefined && (id !== undefined || !Number.isSafeInteger(args.offset) || args.offset < 0)) {
     throw new Error('Use a nonnegative offset only when listing open tasks without an id');
@@ -222,6 +240,20 @@ export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
     const latest = await membersFor(registry,threadId,project,settings.projectWorkspaces);
     if (latest.owner !== team.owner || latest.actor !== team.actor) throw new Error('Board membership changed');
     let task = board.tasks.find(t=>t.id===id);
+    // Commit the acknowledgement with the mutation while holding the board
+    // lock. A dropped HTTP response must not turn a retry into a second edit.
+    let request;
+    if (args.request_id) {
+      const member = latest.members.get(latest.actor);
+      const fields = Object.keys(args).filter(key=>key !== 'workspace').sort().map(key=>[key,args[key]]);
+      const digest = hashThread(JSON.stringify([threadId,latest.actor,member?.key,fields]));
+      request = {key:args.request_id,digest};
+      const prior = task?.receipts?.find(item=>item.key === request.key);
+      if (prior) {
+        if (prior.digest !== digest) throw new Error('Board request_id already used with another actor or payload');
+        return {...prior.result,replayed:true,current_revision:task.revision};
+      }
+    }
     if (action === 'assign') {
       if (task) throw new Error('Task id already used');
       task = assign(args,board,latest,settings);
@@ -238,7 +270,13 @@ export async function swarmBoard(args,{threadId,stateDir,settingsPath}) {
       const displaced = task.history.splice(0,task.history.length-24).filter(isEvidence);
       if (displaced.length) (task.archivedEvidence ??= []).push(...displaced);
     }
+    const result = {id,state:task.state,revision:task.revision,next:current(task)};
+    if (request) {
+      (task.receipts ??= []).push({...request,result});
+      // Older replays still fail closed via the task ID / revision checks.
+      task.receipts = task.receipts.slice(-32);
+    }
     await writeJsonAtomic(file,board);
-    return {id,state:task.state,revision:task.revision,next:current(task)};
+    return result;
   });
 }

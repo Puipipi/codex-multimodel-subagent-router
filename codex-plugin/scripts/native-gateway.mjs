@@ -407,7 +407,7 @@ async function serve(argv) {
       gateway.close().finally(() => {
         try {
           const current = JSON.parse(readFileSync(stateFile, "utf8"));
-          if (current.token === gateway.token) rmSync(stateFile, { force: true });
+          if (current.token === gateway.token && current.pid === process.pid) rmSync(stateFile, { force: true });
         } catch { /* best effort */ }
         process.exit(0);
       });
@@ -431,7 +431,7 @@ async function serve(argv) {
     gateway.close().finally(() => {
       try {
         const current = JSON.parse(readFileSync(stateFile, "utf8"));
-        if (current.token === gateway.token) rmSync(stateFile, { force: true });
+        if (current.token === gateway.token && current.pid === process.pid) rmSync(stateFile, { force: true });
       } catch { /* best effort */ }
       process.exit(0);
     });

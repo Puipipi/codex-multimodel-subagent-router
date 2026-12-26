@@ -1,6 +1,6 @@
 # Codex 主控 · 多模型峰谷子代理
 
-0.13.1 的活跃 plugin、marketplace、MCP、skill 标识统一为 `codex-multimodel-subagent-router`。使用 `$codex-multimodel-subagent-router`；主智能体保持会话和模型，审阅子代理结果。
+0.13.22 的活跃 plugin、marketplace、MCP、skill 标识统一为 `codex-multimodel-subagent-router`。使用 `$codex-multimodel-subagent-router`；主智能体保持会话和模型，审阅子代理结果。
 
 - [当前入口与五个不变量](SKILL.md)
 - [按需执行契约](references/execution.md)
@@ -13,7 +13,7 @@
 
 ## 下载与安装
 
-下载 [最新 ZIP](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/codex-multimodel-subagent-router.zip) 和 [SHA256SUMS.txt](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/SHA256SUMS.txt)，核对哈希后解压到长期保留的目录。根目录和 `codex-plugin/` 内的插件清单都应为新标识、版本 0.13.1；安装来源是根目录市场条目指向的 `./codex-plugin`。
+下载 [最新 ZIP](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/codex-multimodel-subagent-router.zip) 和 [SHA256SUMS.txt](https://github.com/Puipipi/codex-multimodel-subagent-router/releases/latest/download/SHA256SUMS.txt)，核对哈希后解压到长期保留的目录。根目录和 `codex-plugin/` 内的插件清单都应为新标识、版本 0.13.22；安装来源是根目录市场条目指向的 `./codex-plugin`。
 
 **首次安装，且没有启用旧插件时：**
 
@@ -27,7 +27,7 @@ codex plugin list --json
 
 **已经是新标识，只更新版本：**优先保留原注册解压路径，替换为核验后的新 ZIP 内容，再执行上述 `plugin add`。如要改到另一个解压目录，先执行 `codex plugin marketplace remove codex-multimodel-subagent-router`，再用新根目录执行上面两条安装命令。官方 0.169 隔离实测该 marketplace remove 不删除插件缓存，也不重新启用旧插件；不要误用 `plugin remove` 或重新添加旧标识。
 
-安装后 `plugin list --json` 应显示新标识 0.13.1 enabled，旧标识不存在或 disabled。新 hook 需走官方 `/hooks` 审阅，不自动授信。此处安装/枚举验证不代表电脑操作、付费 API 或自动派发已验收。
+安装后 `plugin list --json` 应显示新标识 0.13.22 enabled，旧标识不存在或 disabled。新 hook 需走官方 `/hooks` 审阅，不自动授信。此处安装/枚举验证不代表电脑操作、付费 API 或自动派发已验收。
 
 只迁移安装/显示身份，旧 state 根、settings、profile ID、role、租约、可信归属、child 绑定与协议键保持原位，不复制或重算。只允许一个活跃插件和一个可发现 canonical skill，旧目录 scripts 和旧 cache 保留以兼容在途引用。普通任务不会触发 Apply、绕过 gate 启网关或切换后端。
 

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import fsPromises from "node:fs/promises";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -186,7 +188,7 @@ try {
   for (const attempt of [
     ["finish","other-writer"], ["finish","cli-child",[],"wrong-nonce"],
     ["finish","cli-child",["--status","running"]], ["finish","cli-child",["--status","timed_out"]],
-    ["bind","other-writer"], ["bind","cli-child",["--model","different"]],
+    ["bind","other-writer"], ["bind","cli-child",["--model","different"]], ["bind","cli-child"],
   ]) {
     equal(forWriter(...attempt).status,1,"mismatched child, state or identity cannot change a writer lease");
     assert.deepEqual(await leaseCli.get(workspaceA),active);
@@ -204,20 +206,102 @@ try {
   const finished = runCli(["finish", "--workspace", workspaceA, "--task-nonce", "cli-task-nonce", "--child", "cli-child", "--state-dir", cliState]);
   equal(finished.status, 0, "CLI finish releases the reservation");
   equal((await new NativeWriterLease({ stateDir: cliState }).get(workspaceA)), null, "finish releases the workspace lease");
-  const reservedAgain = await leaseCli.reserve({workspace:workspaceA,parentThreadId:"trusted-parent-A",taskNonce:"cli-task-nonce"});
+  const original = {workspace:workspaceA,parentThreadId:"trusted-parent-A",taskNonce:"cli-task-nonce",childThreadId:"cli-child"};
+  await leaseCli.reserve({...original,taskNonce:"conflicting-task"});
+  equal(forWriter("bind","cli-child",[],"conflicting-task").status,1,"changed nonce cannot rebind a child");
+  equal(await leaseCli.get(workspaceA),null,"the rejected bind cannot strand a reservation");
+  const reservedAgain = await leaseCli.reserve(original);
   equal(forWriter("finish","cli-child").status,1,"late finish cannot erase the next unbound reservation");
-  equal(forWriter("bind","cli-child",["--model","changed"]).status,1,"invalid model cannot claim a reserved lease");
+  await assert.rejects(leaseCli.bind({...original,parentThreadId:"different-owner"},{}),/reservation changed/);
   assert.deepEqual(await leaseCli.get(workspaceA),reservedAgain);
+  equal(forWriter("bind","cli-child",["--model","changed"]).status,1,"invalid model cannot claim a reserved lease");
+  equal(await leaseCli.get(workspaceA),null,"a rejected model releases only this unbound reservation");
+  await leaseCli.reserve(original);
   const rebound = forWriter("bind","cli-child");
   equal(rebound.status,0,"the original writer may resume");
   const second = JSON.parse(rebound.stdout).writer;
   equal(second.registration,2,"the existing task nonce can be reused with a new registration");
+  equal(await leaseCli.release(original),false,"a nonce alone cannot release a registered writer");
   equal(forWriter("finish","cli-child").status,1,"unversioned first-run completion cannot release a later binding");
   equal(forWriter("finish","cli-child",["--registration",String(active.registration)]).status,1,"a delayed first receipt cannot release a later binding");
   assert.deepEqual(await leaseCli.get(workspaceA),{...second,owner:undefined});
   equal((await registryCli.assertOwner("cli-child","trusted-parent-A")).status,"running","new work remains active");
   equal(forWriter("finish","cli-child",["--status","interrupted","--registration",String(second.registration)]).status,0,"the matching interruption can finish the writer");
   equal(await leaseCli.get(workspaceA),null,"the matching writer is released");
+
+  // Reproduce an old bind that published the wrong nonce before checking the registry.
+  const oldState = path.join(root, "pre-registration");
+  const oldLeases = new NativeWriterLease({stateDir:oldState});
+  const oldTasks = new NativeTasks({stateDir:oldState});
+  const worker = {...original,slot:"worker",taskName:"workstream_project_worker",model:"fixture"};
+  const wrong = {...worker,taskNonce:"stale-writer-id"};
+  await oldTasks.begin(worker);
+  await oldLeases.reserve(wrong);
+  await oldLeases.bind(wrong);
+  await assert.rejects(oldLeases.reserve(worker),/already reserved/);
+  await oldTasks.finish(worker);
+  const orphanPath = (await oldLeases._paths(workspaceA)).lease;
+  const orphan = await readFile(orphanPath,"utf8");
+  const baseline = await readFile(oldTasks.file,"utf8");
+  for (const invalid of [{parentThreadId:"other-parent"},{taskNonce:"different-id"}]) {
+    await assert.rejects(oldLeases.reserve({...worker,...invalid}),/already reserved/);
+  }
+  await writeFile(orphanPath,JSON.stringify({...JSON.parse(orphan),registration:5}));
+  await assert.rejects(oldLeases.reserve(worker),/already reserved/);
+  await writeFile(orphanPath,orphan);
+  for (const change of [
+    (data,row)=>{row.reopen_authority_revoked=true;},
+    (data,row)=>{row.writer_registration=1;},
+    (data,row)=>{row.workspace=workspaceB;},
+    (data,row)=>{row.slot="explorer";},
+    (data,row)=>{row.status="interrupted";},
+    (data,row)=>{data.dispatches.next={reuse_child_id:row.child_thread_id};},
+    data=>{data.tasks.other={child_thread_id:"other",task_nonce:wrong.taskNonce};},
+  ]) {
+    const data=JSON.parse(baseline);
+    change(data,data.tasks[worker.childThreadId]);
+    await writeFile(oldTasks.file,JSON.stringify(data));
+    await assert.rejects(oldLeases.reserve(worker),/already reserved|revoked/);
+    equal(await readFile(orphanPath,"utf8"),orphan,"unproven ownership or termination preserves the legacy lease");
+  }
+  await writeFile(oldTasks.file,baseline);
+  equal((await oldLeases.reserve(worker)).recovered_conflicting_binding,true,"recover only the exact completed orphan");
+  const racing = await Promise.allSettled([oldLeases.bind(worker,worker),oldLeases.bind(worker,worker)]);
+  equal(racing.filter(x=>x.status==="fulfilled").length,1,"only one racing bind can win");
+  const receipt = racing.find(x=>x.status==="fulfilled").value.writer;
+  equal(receipt.registration,2,"racing binds never advance the winning registration");
+  const current = JSON.parse(await readFile(oldTasks.file,"utf8"));
+  const missing = structuredClone(current);
+  delete missing.tasks[worker.childThreadId].writer_registration;
+  await writeFile(oldTasks.file,JSON.stringify(missing));
+  await assert.rejects(oldLeases.finish(worker,receipt),/registration/);
+  await writeFile(oldTasks.file,JSON.stringify(current));
+  equal((await oldLeases.finish(worker,receipt)).released,true,"recovered writer finishes normally");
+
+  // Inject a failure at each atomic rename. A late failure must roll back
+  // only this attempt, without consuming the previous registration.
+  for (const destination of [orphanPath, oldTasks.file]) {
+    const before = await readFile(oldTasks.file,"utf8");
+    await oldLeases.reserve(worker);
+    const rename = fsPromises.rename;
+    try {
+      fsPromises.rename = async (source, target) => {
+        if (target === destination) throw new Error("simulated commit error");
+        return rename(source,target);
+      };
+      syncBuiltinESMExports();
+      await assert.rejects(oldLeases.bind(worker,worker),/simulated commit error/);
+    } finally {
+      fsPromises.rename = rename;
+      syncBuiltinESMExports();
+    }
+    equal(await oldLeases.get(workspaceA),null,"failed persistence cannot publish a writer");
+    equal(await readFile(oldTasks.file,"utf8"),before,"failed persistence leaves registry intact");
+  }
+  await oldTasks.begin(worker);
+  await oldLeases.reserve(worker);
+  await assert.rejects(oldLeases.bind(worker,worker),/active writer/);
+  equal((await oldTasks.assertOwner(worker.childThreadId,worker.parentThreadId)).turn_count,3,"unverified running work cannot be replaced");
 
   const readonlyState = path.join(root, "readonly-api-state");
   const readonlyProfile = "abcdefabcdefabcdefabcdef";
